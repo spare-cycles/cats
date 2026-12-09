@@ -1,5 +1,5 @@
 # Publishes to npm through semantic-release on each push to main: analyze the conventional commits,
-# write CHANGELOG.md and package.json, tag, and publish with provenance. Replaces
+# write CHANGELOG.md and package.json, tag, and publish. Replaces
 # .github/workflows/ci.yml's `release` job.
 #
 # Two things the GitHub job got from `id-token: write` do not exist here: npm's trusted publishing
@@ -7,6 +7,10 @@
 # pipeline has no OIDC token to offer npm, so publishing uses an `npm_token` secret (a granular
 # npm automation token with publish rights on @spare-cycles), and the tag and release use a
 # `release_token` secret (a fine-grained PAT with Contents read-write on this repository).
+# Provenance is gone with the move: npm refuses `provenance` on a CI provider it does not know
+# ("Automatic provenance generation not supported for provider: Woodpecker"), and package.json's
+# publishConfig is the only place it can be turned off, so it no longer sets it. Without that, the
+# first run would push the release commit and tag and only then fail to publish.
 #
 # semantic-release reads every tag and commit since the last release, so the clone must be full: the
 # `clone` step below takes no depth limit (Woodpecker's default clone is shallow).
@@ -30,6 +34,13 @@ clone:
       tags: true
 
 steps:
+  # No secret here: dependency lifecycle scripts run during the install, and the deleted GitHub job ran
+  # `npm ci` without the tokens too. The build the publish needs (prepack: tsc) runs no dependency script.
+  - name: install
+    image: *node_image
+    commands:
+      - npm ci --ignore-scripts
+
   - name: release
     image: *node_image
     environment:
@@ -37,7 +48,6 @@ steps:
         from_secret: release_token
       NPM_TOKEN:
         from_secret: npm_token
-      NPM_CONFIG_PROVENANCE: "false"
     commands:
       - |-
         set -eu
@@ -48,6 +58,4 @@ steps:
         # semantic-release's git plugin commits the version bump and pushes the tag with this identity.
         git config user.name "woodpecker-ci"
         git config user.email "woodpecker@spare-cycles"
-        npm install -g npm@latest
-        npm ci
         npx semantic-release
