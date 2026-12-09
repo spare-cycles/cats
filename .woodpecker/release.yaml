@@ -3,9 +3,12 @@
 # .github/workflows/ci.yml's `release` job.
 #
 # The GitHub job published through npm's trusted publishing (an OIDC exchange) and used GITHUB_TOKEN; a
-# Woodpecker pipeline has neither. Four steps, each seeing only what it needs:
+# Woodpecker pipeline has neither. Five steps, each seeing only what it needs:
 #   install  `npm ci --ignore-scripts`: no secret.
-#   release  semantic-release: the org secret `release_token` (tag, commit, GitHub release) and nothing else.
+#   credentials  `npm_token` and `npm_totp_uri`: npm-publish.sh --check proves the token, the 2FA seed and the right to publish
+#            this package (a real read of its maintainers) BEFORE release pushes a commit and a tag, so a refused publish never
+#            leaves a tag with no package.
+#   release  semantic-release: the secret `release_token` (tag, commit, GitHub release) and nothing else.
 #            .releaserc.json sets `npmPublish: false` on its npm plugin (it still bumps package.json): the plugin's
 #            single `npm publish` would use a 2FA code generated a minute before it runs.
 #   pack     npm-pack.sh: no secret. Packs the newest vX.Y.Z tag on origin/main when npm lacks that version.
@@ -13,7 +16,7 @@
 #            `npm_totp_uri` (the account's otpauth URI): it uploads the tarball with a code that
 #            .woodpecker/scripts/totp.py generates immediately before `npm publish`, since npm accepts a code for
 #            30 seconds only. No package or dependency code runs there, and nothing is printed.
-# All three secrets are org-level on spare-cycles (events push and manual); `npm_token` expires on 2027-03-09:
+# The three secrets are repo-level on this repository (events push and manual); `npm_token` expires on 2027-03-09:
 # re-create it then (an expired token fails the publish step, loudly).
 #
 # Recovery: a publish that failed after the release commit and tag were pushed (an expired code, npm down) is not
@@ -58,6 +61,16 @@ steps:
     image: *node_image
     commands:
       - npm ci --ignore-scripts
+
+  - name: credentials
+    image: *node_image
+    environment:
+      NPM_TOKEN:
+        from_secret: npm_token
+      NPM_TOTP_URI:
+        from_secret: npm_totp_uri
+    commands:
+      - bash .woodpecker/scripts/npm-publish.sh --check
 
   - name: release
     image: *node_image
