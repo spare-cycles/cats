@@ -8,14 +8,26 @@
 # npm automation token with publish rights on @spare-cycles), and the tag and release use a
 # `release_token` secret (a fine-grained PAT with Contents read-write on this repository).
 #
-# semantic-release reads every tag and commit since the last release, so the clone must be full:
-# `clone: fetch-depth: 0` (a pull request's shallow clone would make it think every release is new).
+# semantic-release reads every tag and commit since the last release, so the clone must be full: the
+# `clone` step below takes no depth limit (Woodpecker's default clone is shallow).
 when:
   - event: push
     branch: main
 
+# Woodpecker runs the workflows of a commit in parallel: without this, a red tree would be published. The
+# old `release` job had `needs: check`; `ci` is the workflow in ci.yaml.
+depends_on: [ci]
+
 variables:
   - &node_image "node:24-bookworm"
+
+clone:
+  git:
+    image: woodpeckerci/plugin-git
+    settings:
+      partial: false
+      depth: 0
+      tags: true
 
 steps:
   - name: release
