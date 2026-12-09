@@ -1,0 +1,46 @@
+# The gate on every pull request and on each push to main: lint, typecheck, unit tests and build.
+# Replaces .github/workflows/ci.yml's `check` job. npm comes with the node image; the cache is npm ci's
+# own, one run's worth (the Linux agents keep no per-repo volume for this repository).
+when:
+  - event: pull_request
+  - event: push
+    branch: main
+  - event: manual
+
+variables:
+  - &node_image "node:22-bookworm"
+
+steps:
+  - name: install
+    image: *node_image
+    commands:
+      - npm ci
+
+  # Each gate runs even when an earlier one failed, so one run reports every failure.
+  - name: lint
+    image: *node_image
+    when:
+      - status: [success, failure]
+    commands:
+      - npm run lint
+
+  - name: typecheck
+    image: *node_image
+    when:
+      - status: [success, failure]
+    commands:
+      - npm run check-types
+
+  - name: test
+    image: *node_image
+    when:
+      - status: [success, failure]
+    commands:
+      - npm test
+
+  - name: build
+    image: *node_image
+    when:
+      - status: [success, failure]
+    commands:
+      - npm run build

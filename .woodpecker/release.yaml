@@ -1,0 +1,108 @@
+# Releases to npm through semantic-release on each push to main: analyze the conventional commits, write
+# CHANGELOG.md and package.json, tag, create the GitHub release; then publish to npm. Replaces
+# .github/workflows/ci.yml's `release` job.
+#
+# The GitHub job published through npm's trusted publishing (an OIDC exchange) and used GITHUB_TOKEN; a
+# Woodpecker pipeline has neither. Four steps, each seeing only what it needs:
+#   install  `npm ci --ignore-scripts`: no secret.
+#   release  semantic-release: the org secret `release_token` (tag, commit, GitHub release) and nothing else.
+#            .releaserc.json sets `npmPublish: false` on its npm plugin (it still bumps package.json): the plugin's
+#            single `npm publish` would use a 2FA code generated a minute before it runs.
+#   pack     npm-pack.sh: no secret. Packs the newest vX.Y.Z tag on origin/main when npm lacks that version.
+#   publish  npm-publish.sh: the only step holding `npm_token` (a granular token that does not bypass 2FA) and
+#            `npm_totp_uri` (the account's otpauth URI): it uploads the tarball with a code that
+#            .woodpecker/scripts/totp.py generates immediately before `npm publish`, since npm accepts a code for
+#            30 seconds only. No package or dependency code runs there, and nothing is printed.
+# All three secrets are org-level on spare-cycles (events push and manual); `npm_token` expires on 2027-03-09:
+# re-create it then (an expired token fails the publish step, loudly).
+#
+# Recovery: a publish that failed after the release commit and tag were pushed (an expired code, npm down) is not
+# retried by re-running the push pipeline (semantic-release then sees main ahead of that commit and releases
+# nothing). Run the pipeline manually on branch main with the variable PUBLISH_ONLY=1: it skips semantic-release and
+# publishes the newest tag's version if the registry lacks it. That is the one-command recovery.
+#
+# A manual run with DRY_RUN=1 runs `semantic-release --dry-run` on the branch it is started on and a real
+# `npm publish --dry-run` of a throwaway 0.0.0-dryrun.<n> version with a real code: it checks the credentials and the
+# pack and pushes and publishes nothing, so the first real run is not the merge.
+#
+# Provenance is gone with the move: npm refuses `provenance: true` on a CI provider it does not know
+# ("Automatic provenance generation not supported for provider: Woodpecker"), and package.json's publishConfig
+# is the only place it can be turned off, so it no longer sets it.
+#
+# Woodpecker substitutes every dollar-brace expression in this file at compile time and turns an unknown
+# name into an empty string: shell expansions are written with two dollar signs.
+#
+# semantic-release reads every tag and commit since the last release, so the clone below takes no depth limit.
+when:
+  - event: push
+    branch: main
+  - event: manual
+
+# Woodpecker runs the workflows of a commit in parallel: without this, a red tree would be published. The
+# old `release` job had `needs: check`; `ci` is the workflow in ci.yaml.
+depends_on: [ci]
+
+variables:
+  - &node_image "node:24-bookworm"
+
+clone:
+  git:
+    image: woodpeckerci/plugin-git
+    settings:
+      partial: false
+      depth: 0
+      tags: true
+
+steps:
+  - name: install
+    image: *node_image
+    commands:
+      - npm ci --ignore-scripts
+
+  - name: release
+    image: *node_image
+    environment:
+      GITHUB_TOKEN:
+        from_secret: release_token
+    commands:
+      - |-
+        set -eu
+        : "$${GITHUB_TOKEN:?the release_token secret is empty}"
+        if [ -n "$${PUBLISH_ONLY:-}" ]; then echo "PUBLISH_ONLY: semantic-release is skipped"; exit 0; fi
+        # semantic-release's git plugin commits the version bump and pushes the tag with this identity.
+        git config user.name "woodpecker-ci"
+        git config user.email "woodpecker@spare-cycles"
+        case "$${DRY_RUN:-}" in
+          ''|0|false)
+            [ "$CI_PIPELINE_EVENT" = push ] || { echo "FATAL: a manual run needs DRY_RUN=1 or PUBLISH_ONLY=1" >&2; exit 1; }
+            npx semantic-release ;;
+          *) npx semantic-release --dry-run --branches "$CI_COMMIT_BRANCH" ;;
+        esac
+
+  - name: pack
+    image: *node_image
+    commands:
+      - |-
+        set -eu
+        if [ -n "$${PUBLISH_ONLY:-}" ]; then
+          [ "$CI_COMMIT_BRANCH" = main ] || { echo "FATAL: PUBLISH_ONLY runs on branch main" >&2; exit 1; }
+        fi
+        case "$${DRY_RUN:-}" in
+          ''|0|false) bash .woodpecker/scripts/npm-pack.sh ;;
+          *) bash .woodpecker/scripts/npm-pack.sh --dry-run ;;
+        esac
+
+  - name: publish
+    image: *node_image
+    environment:
+      NPM_TOKEN:
+        from_secret: npm_token
+      NPM_TOTP_URI:
+        from_secret: npm_totp_uri
+    commands:
+      - |-
+        set -eu
+        case "$${DRY_RUN:-}" in
+          ''|0|false) bash .woodpecker/scripts/npm-publish.sh ;;
+          *) bash .woodpecker/scripts/npm-publish.sh --dry-run ;;
+        esac
