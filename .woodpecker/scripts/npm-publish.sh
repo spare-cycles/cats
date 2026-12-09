@@ -6,12 +6,19 @@
 # NPM_TOKEN and NPM_TOTP_URI come from Woodpecker secrets. Nothing here prints them and `set -x` is never on.
 # Idempotent on purpose: semantic-release has already pushed the release commit and tag by now, and a publish that
 # failed (an expired code, npm down) is retried by running this again, since the version is then still absent.
-# A dry run skips the "already published" check, so it proves the pack, the token and the code on any branch.
+# A dry run publishes a throwaway prerelease version (npm refuses a dry-run publish over a version that exists),
+# under the `dryrun` tag, so it proves the pack, the token and the code on any branch and can never touch a real
+# version. It consumes no code (a dry run sends no write).
 set -euo pipefail
 : "${NPM_TOKEN:?NPM_TOKEN is empty}"
 : "${NPM_TOTP_URI:?NPM_TOTP_URI is empty}"
 dry=()
-[ "${1:-}" != --dry-run ] || dry=(--dry-run)
+tag=latest
+if [ "${1:-}" = --dry-run ]; then
+  dry=(--dry-run)
+  tag=dryrun
+  npm pkg set version="0.0.0-dryrun.${CI_PIPELINE_NUMBER:-0}"
+fi
 
 name="$(node -p 'require("./package.json").name')"
 version="$(node -p 'require("./package.json").version')"
@@ -26,5 +33,5 @@ if [ "${#dry[@]}" -eq 0 ] && NPM_CONFIG_USERCONFIG="$userconfig" npm view "$name
 fi
 
 otp="$(printf '%s' "$NPM_TOTP_URI" | python3 .woodpecker/scripts/totp.py)"
-npm publish --userconfig "$userconfig" --tag latest --otp "$otp" "${dry[@]}"
-echo "$name@$version ${dry[*]:+(dry run) }published"
+npm publish --userconfig "$userconfig" --tag "$tag" --otp "$otp" "${dry[@]}"
+echo "$name@$(node -p 'require("./package.json").version') ${dry[*]:+(dry run) }published"
