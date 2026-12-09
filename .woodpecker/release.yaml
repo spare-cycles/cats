@@ -7,8 +7,8 @@
 # pipeline has no OIDC token to offer npm, so publishing uses an `npm_token` secret (a granular
 # npm automation token with publish rights on @spare-cycles), and the tag and release use a
 # `release_token` secret (a fine-grained PAT with Contents read-write on this repository).
-# Woodpecker substitutes every ${...} in this file at compile time and turns an unknown name into an empty
-# string: shell expansions are written $${...}.
+# Woodpecker substitutes every dollar-brace expression in this file at compile time and turns an unknown
+# name into an empty string: shell expansions are written with two dollar signs.
 # Provenance is gone with the move: npm refuses `provenance` on a CI provider it does not know
 # ("Automatic provenance generation not supported for provider: Woodpecker"), and package.json's
 # publishConfig is the only place it can be turned off, so it no longer sets it. Without that, the
