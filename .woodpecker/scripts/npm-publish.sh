@@ -6,13 +6,18 @@
 # Both credentials are checked before anything is uploaded: `npm whoami` proves npm_token, and `npm token list` with a
 # fresh code proves the 2FA seed in npm_totp_uri (it needs a valid code and changes nothing). A bad credential fails here,
 # naming the secret, instead of at the end of a release.
+#   npm-publish.sh --check      credentials and publish rights only: runs before semantic-release pushes a commit and a tag,
+#                               so a failure leaves nothing behind. The account must be a maintainer of the package, or the
+#                               package must not exist yet and sit in the @spare-cycles scope (npm answers 403 otherwise).
 #   npm-publish.sh [--dry-run]
 set -euo pipefail
 : "${NPM_TOKEN:?NPM_TOKEN is empty}"
 : "${NPM_TOTP_URI:?NPM_TOTP_URI is empty}"
 out="$CI_WORKSPACE/.ci"
 dry=()
+check_only=false
 [ "${1:-}" != --dry-run ] || dry=(--dry-run)
+[ "${1:-}" != --check ] || check_only=true
 
 userconfig="$(mktemp)"
 trap 'rm -f "$userconfig"' EXIT
@@ -27,6 +32,22 @@ if ! npm token list --userconfig "$userconfig" --otp "$(totp)" >/dev/null 2>&1; 
   echo "FATAL: npm rejected the one-time code made from the npm_totp_uri secret (npm token list failed): the seed is wrong or the token cannot list tokens" >&2
   exit 1
 fi
+name="$(node -p "require('./package.json').name")"
+me="$(npm whoami --userconfig "$userconfig")"
+if npm view "$name" name >/dev/null 2>&1; then
+  if ! npm view "$name" maintainers --json | node -e '
+    const m = JSON.parse(require("fs").readFileSync(0, "utf8")); const l = Array.isArray(m) ? m : [m];
+    process.exit(l.some((x) => String(x).split(" ")[0] === process.argv[1]) ? 0 : 1);' "$me"; then
+    echo "FATAL: npm account $me is not a maintainer of $name (maintainers: $(npm view "$name" maintainers | tr '\n' ' ')): npm would answer 403 to the publish, after the release pushed a commit and a tag" >&2
+    exit 1
+  fi
+else
+  case "$name" in
+    @spare-cycles/*) ;;
+    *) echo "FATAL: $name is not on npm yet and is not in the @spare-cycles scope: publishing it would claim a name that is not ours" >&2; exit 1 ;;
+  esac
+fi
+$check_only && { echo "credentials ok"; exit 0; }
 [ -f "$out/package.tgz" ] || { echo "credentials ok; no .ci/package.tgz: nothing to publish"; exit 0; }
 # npm accepts a one-time code once, and the seed check above just used this window's: wait for the next window.
 sleep "$((30 - $(date +%s) % 30 + 1))"
