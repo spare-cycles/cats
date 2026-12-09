@@ -14,9 +14,13 @@
 #
 # semantic-release reads every tag and commit since the last release, so the clone must be full: the
 # `clone` step below takes no depth limit (Woodpecker's default clone is shallow).
+# A manual run with DRY_RUN=1 runs `semantic-release --dry-run` on the branch it is started on: it
+# analyzes the commits, checks the npm and GitHub credentials and pushes nothing, so the first real run
+# is not the merge. Start it on the pull request's branch (Run pipeline, branch, variable DRY_RUN=1).
 when:
   - event: push
     branch: main
+  - event: manual
 
 # Woodpecker runs the workflows of a commit in parallel: without this, a red tree would be published. The
 # old `release` job had `needs: check`; `ci` is the workflow in ci.yaml.
@@ -58,4 +62,8 @@ steps:
         # semantic-release's git plugin commits the version bump and pushes the tag with this identity.
         git config user.name "woodpecker-ci"
         git config user.email "woodpecker@spare-cycles"
-        npx semantic-release
+        case "${DRY_RUN:-}" in
+          ''|0|false) [ "$CI_PIPELINE_EVENT" = push ] || { echo "FATAL: a manual run publishes nothing without DRY_RUN=1" >&2; exit 1; }
+                      npx semantic-release ;;
+          *) npx semantic-release --dry-run --branches "$CI_COMMIT_BRANCH" ;;
+        esac
