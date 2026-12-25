@@ -9,7 +9,8 @@
   },
   "repository": "github:spare-cycles/cats",
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "provenance": true
   },
   "sideEffects": false,
   "files": [
