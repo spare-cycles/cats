@@ -2,15 +2,19 @@ import { waitFor } from '@testing-library/dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import atlas from '../assets/atlas.json';
+import rabbitAtlas from '../assets/rabbit.json';
 import { loadAtlas, mountCatStrip } from './dom.js';
 
 const svg =
   '<svg xmlns="http://www.w3.org/2000/svg" width="1620" height="540"></svg>';
 
-const okFetch = (url: string) =>
-  Promise.resolve(
+const okFetch = (url: string) => {
+  if (url.endsWith('/rabbit.json'))
+    return Promise.resolve(new Response(JSON.stringify(rabbitAtlas)));
+  return Promise.resolve(
     new Response(url.endsWith('.json') ? JSON.stringify(atlas) : svg)
   );
+};
 const fetchMock = vi.fn(okFetch);
 
 const rafMock = vi.fn((): number => 1);
@@ -67,6 +71,8 @@ describe('Le bandeau des chats', () => {
     expect(strip).toHaveTextContent('Biscuit');
     expect(strip).toHaveTextContent('Butter');
     expect(fetchMock).toHaveBeenCalledWith('/cats/atlas.json');
+    // A host that ships only the cats' files sees no request for the rabbit's.
+    expect(fetchMock).not.toHaveBeenCalledWith('/cats/rabbit.json');
     expect(rafMock).toHaveBeenCalled();
   });
 
@@ -144,6 +150,56 @@ describe('Le bandeau des chats', () => {
     );
     expect(stripEl()).not.toBeNull();
     expect(stripEl()?.children).toHaveLength(0);
+    error.mockRestore();
+  });
+
+  // The captain's ask: a new animal in the library, a rabbit holding a carrot.
+  it('monte un lapin nommé qui tient sa carotte, depuis rabbit.json', async () => {
+    mountCatStrip({
+      assets: '/rabbit',
+      cats: [
+        { name: 'Biscuit', color: '#D9822B' },
+        { name: 'Hop', color: '#9C7A5B', animal: 'rabbit' },
+      ],
+    });
+    // The cat, the rabbit and the rabbit's carrot.
+    await waitFor(() => expect(stripEl()?.children).toHaveLength(3));
+    expect(fetchMock).toHaveBeenCalledWith('/rabbit/rabbit.json');
+    expect(fetchMock).toHaveBeenCalledWith('/rabbit/rabbit-carrot.svg');
+    const rabbit = stripEl()?.querySelector('[data-cats-animal="rabbit"]');
+    expect(rabbit).toHaveTextContent('Hop');
+    // One mask per tone: the coat's three, the carrot and its leaves.
+    expect(rabbit?.querySelectorAll('div')).toHaveLength(5);
+    expect(rabbit?.children[3]).toHaveStyle({
+      backgroundColor: 'rgb(240, 128, 32)',
+    });
+    // The carrot is in the paws, drawn by the rabbit's own frames.
+    expect(stripEl()?.querySelector('[data-cats-carrot]')).toHaveStyle({
+      display: 'none',
+    });
+  });
+
+  it('garde les chats quand l’atlas des lapins est injoignable, et le dit', async () => {
+    fetchMock.mockImplementation((url: string) =>
+      url.includes('/rabbit')
+        ? Promise.resolve(new Response('', { status: 404 }))
+        : okFetch(url)
+    );
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mountCatStrip({
+      assets: '/norabbit',
+      cats: [
+        { name: 'Biscuit', color: '#D9822B' },
+        { name: 'Hop', color: '#9C7A5B', animal: 'rabbit' },
+      ],
+    });
+    await waitFor(() => expect(stripEl()?.children).toHaveLength(1));
+    expect(stripEl()).toHaveTextContent('Biscuit');
+    expect(stripEl()).not.toHaveTextContent('Hop');
+    expect(error).toHaveBeenCalledWith(
+      'cats: rabbit atlas unavailable',
+      expect.anything()
+    );
     error.mockRestore();
   });
 

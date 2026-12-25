@@ -27,6 +27,14 @@ describe('La troupe', () => {
     ).toBe(false);
   });
 
+  it('accepte un lapin et refuse un animal inconnu', () => {
+    const one = (animal: string) =>
+      rosterSchema.safeParse([{ name: 'Hop', color: '#9C7A5B', animal }])
+        .success;
+    expect(one('rabbit')).toBe(true);
+    expect(one('dog')).toBe(false);
+  });
+
   it(`refuse plus de ${MAX_CATS} chats`, () => {
     const cats = Array.from({ length: MAX_CATS + 1 }, () => ({
       name: 'Tom',

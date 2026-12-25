@@ -33,6 +33,17 @@ export type AtlasAction = {
   rate?: number;
   /** Par image, le haut de la tête `[x, y]` en px de sprite : où accrocher le nom. */
   head?: [number, number][];
+  /**
+   * A drop: from image `frame` on the page draws the carrot, which was centred
+   * at `pivot` (sprite px in the cell) and turned like tumble image `turn`.
+   */
+  release?: { frame: number; pivot: [number, number]; turn: number };
+  /** A pick-up: from this image on the carrot is in the paws, drawn by the row. */
+  grab?: number;
+  /** A carrot row: where the carrot's centre sits in the cell, sprite px. */
+  pivot?: [number, number];
+  /** A carrot row, per image: sprite px from the centre down to the carrot's lowest pixel. */
+  low?: number[];
 };
 export type Atlas = {
   cols: number;
@@ -42,8 +53,11 @@ export type Atlas = {
   gutter: number;
   width: number;
   height: number;
-  tones: Tone[];
+  /** One mask per tone: the coat's three, then any painted the same on every coat. */
+  tones: string[];
   coats: Record<string, Record<Tone, string>>;
+  /** Colours of the tones that are not the coat's (a rabbit's carrot and its leaves). */
+  paints?: Record<string, string>;
   actions: Record<string, AtlasAction>;
 };
 export type Knobs = {
@@ -66,6 +80,8 @@ export type World = {
   cursor: Cursor;
   cats: Cat[];
   events: WorldEvent[];
+  /** Floor x of the rabbits' centres: a cat does not settle on a rabbit. */
+  rabbits?: number[];
 };
 export type Gait = 'walk' | 'run';
 export type Goal = {
@@ -149,6 +165,7 @@ type Sense = {
   cursorD: number;
   others: Other[];
   nearest: Other | undefined;
+  rabbits: number[];
   W: number;
   day: CatDayPhase;
 };
@@ -477,6 +494,7 @@ export function createEngine(atlas: Atlas): Engine {
       cursorD,
       others,
       nearest: others[0],
+      rabbits: world.rabbits ?? [],
       W: world.width,
       day: catDayPhase(now),
     };
@@ -534,12 +552,14 @@ export function createEngine(atlas: Atlas): Engine {
     const hi = s.W - CELL;
     const min = minMove[gait];
     // Two cats in the same place read as one broken cat: a spot scores higher
-    // the more room it leaves to the nearest other cat, whatever the decision.
+    // the more room it leaves to the nearest other cat or rabbit, whatever the
+    // decision.
+    const bodies = [...s.others.map((o) => o.x), ...s.rabbits];
     const room = (x: number) =>
-      s.others.length
+      bodies.length
         ? Math.min(
             1,
-            Math.min(...s.others.map((o) => Math.abs(o.x - x))) / (CELL * 1.5)
+            Math.min(...bodies.map((o) => Math.abs(o - x))) / (CELL * 1.5)
           )
         : 1;
     let best: number | null = null;

@@ -3,9 +3,10 @@
 # requires-python = ">=3.11"
 # dependencies = ["pillow>=11", "numpy>=2", "scipy>=1.13"]
 # ///
-"""Generate the cat sprite atlas for the back-office footer: several actions that
-chain into each other without a jump, in three flat tones so the coat can be
-swapped at runtime.
+"""Generate an animal's sprite atlas for the back-office footer (the cats, or the
+rabbit with its carrot): several actions that chain into each other without a
+jump, in three flat coat tones so the coat can be swapped at runtime, plus fixed
+tones for a prop that keeps its own colours (the carrot).
 
 Why this shape (sources in the git history of this file's PR):
   - Motion comes from an image-to-video model; every frame is then turned into
@@ -24,8 +25,16 @@ Why this shape (sources in the git history of this file's PR):
   - Sit and lie poses are the last frame of the clip that gets there, so identity
     and scale are the video's own, not a second image generation.
 
-Atlas: one row per action, one SVG mask per tone (dark / body / light). A page
-paints each mask with a CSS colour, so any coat is a palette swap.
+The rabbit is the same pipeline with one prop. Its still holds the carrot; a
+second still is the carrot alone, which code lays on the floor (the pose a
+pick-up starts from) and rotates (the frames of a tumble). A carrot that is not
+touching the rabbit is never in the rabbit's frames (`largest` keeps one piece):
+the page draws it then, from the carrot rows, and the atlas says at which frame
+the drop lets go of it and the pick-up takes it back.
+
+Atlas: one row per action, one SVG mask per tone (dark / body / light, then the
+fixed tones). A page paints each coat mask with a CSS colour, so any coat is a
+palette swap, and each fixed tone with the atlas's own paint.
 
 Usage:
     export OPENROUTER_API_KEY=<your OpenRouter API key>
@@ -33,6 +42,9 @@ Usage:
     scripts/cat-sprites.py stand --use 2       # pick one, build canvas + geometry
     scripts/cat-sprites.py clips               # waves of video jobs, cached
     scripts/cat-sprites.py build               # grids, atlas, previews (free)
+    scripts/cat-sprites.py --animal rabbit stand --n 3        # same steps, in .work/rabbit
+    scripts/cat-sprites.py --animal rabbit stand --prop --n 2 # carrot candidates
+    scripts/cat-sprites.py --animal rabbit stand --prop --use 1
 """
 
 from __future__ import annotations
@@ -49,6 +61,7 @@ import tempfile
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -56,74 +69,236 @@ from PIL import Image, ImageOps
 from scipy import ndimage
 
 API = "https://openrouter.ai/api/v1"
-KEY = (0, 255, 0)
 SIDE = 640
 STILL_MODEL = "google/gemini-3.1-flash-image"
 VIDEO_MODEL = "bytedance/seedance-2.5"  # #1 Artificial Analysis image-to-video, Nov 2026
 VIDEO_FPS = 24
 ROWS, COLS = 34, 52  # one cell of the atlas, in sprite pixels
-STAND_ROWS = 30  # the standing cat, tail included, is this many pixels tall
 T_OUT = 232  # luminance at or above this is the white outline
 COVER = 0.35  # a cell is on when this much of it is cat
-TONES = ("dark", "body", "light")
-
-# Ground speed each gait is played at, relative to the walk: a cat gallops a good
-# deal faster than it walks, and the clips do not come out that way on their own.
-GAIT_PACE = {"walk": 1.0, "run": 2.5}
-TRANSITION_RATE = {"sit-down": 1.9, "stand-up": 1.9, "lie-down": 1.7, "get-up": 1.7, "turn": 1.3}
+COAT_TONES = ("dark", "body", "light")
 PAW_SPACING = 120  # video px: contacts farther apart than this are different paws, not one that moved
+HUE_SAT = 89  # PIL saturation (0-255): a pixel this saturated in a prop's hue range is the prop's, not the coat's
 
-STILL_PROMPT = (
-    "A single cat in exact side view facing right, standing in a neutral pose on all four legs: four "
-    "paws planted flat on the ground, the legs straight and close together, head up, two clearly "
-    "visible pointed triangular ears standing upright on top of the head, exactly one tail raised "
-    "behind in a gentle curve with a rounded tip. Flat vector illustration in exactly three flat tones "
-    "and nothing else: medium grey #8A8A8A for the body; dark grey #4A4A4A for tabby stripes across the "
-    "back and tail, the inside of the ears, the tail tip and one small round eye; light grey #C4C4C4 "
-    "for the muzzle, chest, belly and paws. No nose detail, no whiskers, no outline other than a clean "
-    "pure white #FFFFFF border about 6 pixels wide around the whole cat. No gradients, no shading, no "
-    "texture. The whole cat is visible with wide margins. CRITICAL BACKGROUND: flat chroma-key green "
-    "exactly #00FF00, no gradient, no shadow, no ground line. No text."
+
+@dataclass(frozen=True)
+class Species:
+    """Everything that differs between two animals; the pipeline is the same."""
+
+    noun: str
+    atlas: str  # file prefix: <atlas>.json, <atlas>-<tone>.svg
+    key: tuple[int, int, int]
+    key_hue: float  # degrees
+    key_sat: int  # PIL saturation (0-255) a key pixel has at least
+    still_prompt: str
+    common: str
+    # name -> (first node, last node or None, seconds, prompt)
+    clips: dict[str, tuple[str, str | None, int, str]]
+    node_from: dict[str, str]  # pose = last frame of this clip
+    # action -> how it is cut. fps for one-shots and cycles; gaits take theirs from the loop.
+    actions: dict[str, dict]
+    coats: dict[str, tuple[str, str, str]]
+    base: str  # the node the generated still becomes
+    mirror: dict[str, str]  # mirrored node -> the node it mirrors
+    idle: tuple[str, str]  # one still frame of this node, for a pause
+    reversals: dict[str, str]  # one-shot -> its time-reverse
+    gait_pace: dict[str, float]
+    pace_ref: str  # the gait the others' pace is relative to
+    transition_rate: dict[str, float]
+    stand_rows: int  # the base pose is this many sprite pixels tall
+    fit: tuple[str, float]  # the base still fills this share of the canvas's width or height
+    preview_coat: str
+    hues: dict[str, tuple[float, float]] = field(default_factory=dict)  # fixed tone -> hue range, degrees
+    paints: dict[str, str] = field(default_factory=dict)  # fixed tone -> its colour
+    prop: str | None = None  # what the animal holds and the page draws when it is apart
+    prop_prompt: str | None = None
+    composites: dict[str, str] = field(default_factory=dict)  # pose -> the pose it is, the prop lying before it
+    releases: tuple[str, ...] = ()  # one-shots in which the prop leaves the animal
+    grabs: tuple[str, ...] = ()  # one-shots in which the animal takes it back
+    pose_word: str = "standing"  # the gaits' end pose, for the reviewers
+    page_note: str = "The animal as the page plays it, for a while. Does every move read as what it is, with no pop or slide?"
+    notes: dict[str, str] = field(default_factory=dict)  # action -> what its reviewer must know
+
+    @property
+    def tones(self) -> tuple[str, ...]:
+        return COAT_TONES + tuple(self.hues)
+
+
+CAT = Species(
+    noun="cat",
+    atlas="atlas",
+    key=(0, 255, 0),
+    key_hue=120,
+    key_sat=77,
+    still_prompt=(
+        "A single cat in exact side view facing right, standing in a neutral pose on all four legs: four "
+        "paws planted flat on the ground, the legs straight and close together, head up, two clearly "
+        "visible pointed triangular ears standing upright on top of the head, exactly one tail raised "
+        "behind in a gentle curve with a rounded tip. Flat vector illustration in exactly three flat tones "
+        "and nothing else: medium grey #8A8A8A for the body; dark grey #4A4A4A for tabby stripes across the "
+        "back and tail, the inside of the ears, the tail tip and one small round eye; light grey #C4C4C4 "
+        "for the muzzle, chest, belly and paws. No nose detail, no whiskers, no outline other than a clean "
+        "pure white #FFFFFF border about 6 pixels wide around the whole cat. No gradients, no shading, no "
+        "texture. The whole cat is visible with wide margins. CRITICAL BACKGROUND: flat chroma-key green "
+        "exactly #00FF00, no gradient, no shadow, no ground line. No text."
+    ),
+    common=(
+        " Static camera, no zoom, no pan, no cut. The cat stays on the same spot of the frame and keeps "
+        "exactly its three flat grey tones, white outline and flat vector style, with no shading, no fur "
+        "texture and no motion blur. Plain flat solid bright green background (#00FF00) everywhere: no "
+        "ground, no shadow, no props, no text. Exact side view."
+    ),
+    clips={
+        "walk": ("stand", "stand", 5, "The cat from the start image starts to walk in place, as if on a treadmill: it takes several big, clear, evenly paced strides with its four legs alternating and its tail swaying, then slows down and comes to a stop, standing still in exactly the same pose as at the start, facing right."),
+        "run": ("stand", "stand", 5, "The cat from the start image starts to run: a quick, brief crouch of under half a second with the legs still visible and the tail kept up, a strong push-off from the hind legs, then a fast, bouncy gallop in place, as if on a treadmill, the four legs reaching far forward and back, the tail streaming behind as one continuous shape; several quick strides, then it brakes with its front paws planted, the hind legs coming under it, and stops, standing still in exactly the same pose as at the start, facing right."),
+        "turn": ("stand", "stand-mirror", 4, "The cat from the start image turns around by walking a tight U-turn on the spot: it lifts and sets down each paw in small clear steps, the front legs stepping round first and the hind legs following, the head leading the turn, so that the body swings round step by step, never spinning or gliding on its paws. It ends standing still facing left in exactly the pose of the last frame."),
+        "sit-down": ("stand", None, 4, "The cat from the start image sits down on the floor: the hind legs fold, the rump lowers to the ground, the front legs stay straight, the back becomes upright; it ends sitting upright and completely still, the tail curled around its feet, facing right."),
+        "sit-idle": ("sit", "sit", 4, "The cat sits perfectly still and calm, breathing very gently: the chest rises and falls slightly, the tail tip twitches once, one ear flicks once; otherwise it does not move, and it ends in exactly the same pose as at the start."),
+        "sit-lick": ("sit", "sit", 5, "The cat sits and licks its front paw: it lifts one front paw to its mouth and licks it several times with a small repeated movement of the head, then lowers the paw and sits still in exactly the same pose as at the start."),
+        "lie-down": ("sit", None, 4, "The cat from the start image lies down on the floor: it lowers its chest and body to the ground, the front paws folded under it, the belly resting on the floor, the head held up, the tail curled along its body; it ends lying completely still, facing right."),
+        "lie-idle": ("lie", "lie", 4, "The cat lies still on the floor, breathing slowly: the body rises and falls very slightly, the tail tip flicks once, one ear twitches once; otherwise it does not move, and it ends in exactly the same pose as at the start."),
+    },
+    node_from={"sit": "sit-down", "lie": "lie-down"},
+    actions={
+        "walk": dict(kind="gait", clip="walk", n=8),
+        "run": dict(kind="gait", clip="run", n=8),
+        "turn": dict(kind="oneshot", clip="turn", fps=12, seconds=1.2),
+        "sit-down": dict(kind="oneshot", clip="sit-down", fps=10, seconds=1.4),
+        "sit-idle": dict(kind="cycle", clip="sit-idle", n=12),
+        "sit-lick": dict(kind="cycle", clip="sit-lick", n=30),
+        "lie-down": dict(kind="oneshot", clip="lie-down", fps=10, seconds=1.4),
+        "lie-idle": dict(kind="cycle", clip="lie-idle", n=12),
+    },
+    coats={
+        "orange tabby": ("#8F4A12", "#D9822B", "#F3C48A"),
+        "grey tabby": ("#4B5058", "#8A8F98", "#C9CDD3"),
+        "black": ("#101012", "#2B2B30", "#55555E"),
+        "cream": ("#B89A66", "#E8D3A9", "#F7ECD3"),
+    },
+    base="stand",
+    mirror={"stand-mirror": "stand"},
+    # A cat that stops to think stays on its feet: one still frame of the stand,
+    # so resting does not always cost a sit-down and a stand-up.
+    idle=("stand-idle", "stand"),
+    reversals={"sit-down": "stand-up", "lie-down": "get-up"},
+    # Ground speed each gait is played at, relative to the walk: a cat gallops a good
+    # deal faster than it walks, and the clips do not come out that way on their own.
+    gait_pace={"walk": 1.0, "run": 2.5},
+    pace_ref="walk",
+    transition_rate={"sit-down": 1.9, "stand-up": 1.9, "lie-down": 1.7, "get-up": 1.7, "turn": 1.3},
+    stand_rows=30,  # the standing cat, tail included
+    fit=("width", 0.5),
+    preview_coat="orange tabby",
+    notes={"turn": " It must read as the cat turning around in place to face the other way. After the "
+                   "last frame the page mirrors the sprite, so the last frame must already face left."},
 )
 
-COMMON = (
-    " Static camera, no zoom, no pan, no cut. The cat stays on the same spot of the frame and keeps "
-    "exactly its three flat grey tones, white outline and flat vector style, with no shading, no fur "
-    "texture and no motion blur. Plain flat solid bright green background (#00FF00) everywhere: no "
-    "ground, no shadow, no props, no text. Exact side view."
+# The carrot keeps its colours on any coat, so it has tones of its own, told
+# from the greys by hue. Its leaves are green: the key moves to magenta.
+RABBIT = Species(
+    noun="rabbit",
+    atlas="rabbit",
+    key=(255, 0, 255),
+    key_hue=300,
+    # Green carries most of the luminance, so the white outline's fringe on a
+    # magenta key is darker than on green and falls under T_OUT: a lower floor
+    # on saturation still calls it key. The greys stay far below it.
+    key_sat=38,
+    still_prompt=(
+        "A single rabbit in exact side view facing right, sitting up on its haunches and holding one carrot "
+        "in its two front paws in front of its chest: the hind legs folded under the body with the long hind "
+        "feet flat on the ground, the back upright, the head up, two long ears standing straight up, a small "
+        "round tail behind. The carrot is about as long as the rabbit's head, held at a slant, its pointed "
+        "tip up at the rabbit's mouth and its leafy top below the paws. Flat vector illustration in exactly "
+        "five flat colours and nothing else: medium grey #8A8A8A for the body; dark grey #4A4A4A for the "
+        "inside of the ears and one small round eye; light grey #C4C4C4 for the muzzle, chest, belly, paws "
+        "and tail; bright orange #F08020 for the carrot; leaf green #3C9A3C for the carrot's leaves. No nose "
+        "detail, no whiskers, no pink, no outline other than a clean pure white #FFFFFF border about 6 pixels "
+        "wide around the whole rabbit and carrot. No gradients, no shading, no texture. The whole rabbit is "
+        "visible with wide margins. CRITICAL BACKGROUND: flat chroma-key magenta exactly #FF00FF, no "
+        "gradient, no shadow, no ground line. No text."
+    ),
+    prop_prompt=(
+        "A single carrot lying flat on its side in exact side view, horizontal, its pointed tip to the right "
+        "and a small bunch of leaves at its left end. Flat vector illustration in exactly two flat colours and "
+        "nothing else: bright orange #F08020 for the carrot and leaf green #3C9A3C for the leaves. No outline "
+        "other than a clean pure white #FFFFFF border about 6 pixels wide around the whole carrot. No "
+        "gradients, no shading, no texture, no ground. The whole carrot is visible with wide margins. "
+        "CRITICAL BACKGROUND: flat chroma-key magenta exactly #FF00FF, no gradient, no shadow. No text."
+    ),
+    common=(
+        " Static camera, no zoom, no pan, no cut. The rabbit stays on the same spot of the frame and keeps "
+        "exactly its three flat grey tones, the carrot keeps its flat orange and green, both keep their white "
+        "outline and flat vector style, with no shading, no fur texture and no motion blur. Plain flat solid "
+        "bright magenta background (#FF00FF) everywhere: no ground, no shadow, no other props, no text. "
+        "Exact side view."
+    ),
+    clips={
+        "hold-idle": ("hold", "hold", 4, "The rabbit sits up holding its carrot in its front paws and sniffs the carrot's tip, its nose twitching, one ear flicking once; it does not bite, the carrot does not change, the rabbit otherwise does not move, and it ends in exactly the same pose as at the start."),
+        "drop": ("hold", None, 4, "The carrot slips out of the rabbit's front paws: it falls to the floor, bounces off it and tumbles away to the right, out of the picture. The rabbit drops onto all four paws in a low crouch, looking after it, its ears up; it ends crouching completely still on all four paws, facing right, with no carrot anywhere in the picture."),
+        "hop": ("crouch", "crouch", 5, "The rabbit from the start image starts to hop in place, as if on a treadmill: several quick, even bunny hops, the long hind legs pushing off together and the front paws landing first, then it slows down and stops, crouching still on all four paws in exactly the same pose as at the start, facing right."),
+        "pick-up": ("fetch", "hold", 4, "The rabbit stretches its neck down to the carrot lying on the floor in front of it, picks it up with its mouth, sits up on its haunches and takes it in its two front paws, ending sitting up holding the carrot in exactly the pose of the last frame."),
+        "eat": ("hold", "crouch", 5, "The rabbit eats its carrot: it munches it quickly from the tip down with small fast bites, the carrot getting shorter and shorter until it is completely gone, leaves included; then it drops onto all four paws and ends crouching still in exactly the pose of the last frame, with no carrot left."),
+        "find": ("crouch", "hold", 5, "The rabbit sniffs the floor in front of it, digs quickly with its front paws, pulls a whole new carrot out of the ground with its mouth, sits up on its haunches and takes it in its two front paws, ending in exactly the pose of the last frame."),
+        "turn": ("crouch", "crouch-mirror", 4, "The rabbit from the start image turns around on the spot with small hops: the front paws step round first and the hind legs follow, the head leading the turn, the body swinging round hop by hop, never spinning or gliding. It ends crouching still facing left in exactly the pose of the last frame."),
+    },
+    node_from={"crouch": "drop"},
+    actions={
+        "hold-idle": dict(kind="cycle", clip="hold-idle", n=12),
+        "drop": dict(kind="oneshot", clip="drop", fps=12, seconds=1.5),
+        "hop": dict(kind="gait", clip="hop", n=8),
+        "pick-up": dict(kind="oneshot", clip="pick-up", fps=12, seconds=1.5),
+        "eat": dict(kind="oneshot", clip="eat", fps=10, seconds=2.5),
+        "find": dict(kind="oneshot", clip="find", fps=10, seconds=2.0),
+        "turn": dict(kind="oneshot", clip="turn", fps=12, seconds=1.2),
+    },
+    coats={
+        "wild brown": ("#5E4330", "#9C7A5B", "#D8C4AE"),
+        "grey": ("#4E4F55", "#8D8E94", "#CDCED2"),
+        "white": ("#A9A49C", "#EFECE6", "#FFFFFF"),
+    },
+    base="hold",
+    mirror={"crouch-mirror": "crouch"},
+    # The rabbit waits on all fours for its carrot to come to rest.
+    idle=("crouch-idle", "crouch"),
+    reversals={},
+    gait_pace={"hop": 1.0},
+    pace_ref="hop",
+    transition_rate={"drop": 1.2, "pick-up": 1.3, "find": 1.2, "turn": 1.3},
+    stand_rows=28,  # sitting up with its carrot, ears included
+    # Sitting up, a rabbit is taller than it is long: fit its height, or the
+    # ears would leave the canvas.
+    fit=("height", 0.45),
+    preview_coat="wild brown",
+    hues={"carrot": (5, 50), "leaf": (70, 170)},
+    paints={"carrot": "#F08020", "leaf": "#3C9A3C"},
+    prop="carrot",
+    composites={"fetch": "crouch"},
+    releases=("drop",),
+    grabs=("pick-up",),
+    pose_word="crouching",
+    page_note=(
+        "The rabbit as the page plays it, for a while: it sits up holding its carrot, drops it, the carrot "
+        "tumbles away and comes to rest on the floor, the rabbit hops after it, picks it up, eats it, digs up "
+        "a new one and starts again (it may turn round first). Does each step read as that? Does the "
+        "carrot's fall, bounce and roll look physical? Does the rabbit pick the carrot up where it lies, with "
+        "no jump of the rabbit or of the carrot when the carrot changes from the page's drawing to the "
+        "rabbit's paws and back?"
+    ),
+    notes={
+        "drop": " The carrot leaves the rabbit's paws part-way through; from then on the page draws the "
+                "carrot itself, tumbling away, so the later frames rightly show no carrot.",
+        "pick-up": " The carrot lies on the floor in front of the rabbit, drawn by the page, until the "
+                   "rabbit takes it; the frames show it only from then on.",
+        "turn": " It must read as the rabbit turning around in place to face the other way. After the "
+                "last frame the page mirrors the sprite, so the last frame must already face left.",
+        "carrot-tumble": " This is the carrot alone, tumbling end over end through the air; the page "
+                         "moves it along a bouncing path, the frames only turn it.",
+    },
 )
 
-# name -> (first node, last node or None, seconds, prompt)
-CLIPS: dict[str, tuple[str, str | None, int, str]] = {
-    "walk": ("stand", "stand", 5, "The cat from the start image starts to walk in place, as if on a treadmill: it takes several big, clear, evenly paced strides with its four legs alternating and its tail swaying, then slows down and comes to a stop, standing still in exactly the same pose as at the start, facing right."),
-    "run": ("stand", "stand", 5, "The cat from the start image starts to run: a quick, brief crouch of under half a second with the legs still visible and the tail kept up, a strong push-off from the hind legs, then a fast, bouncy gallop in place, as if on a treadmill, the four legs reaching far forward and back, the tail streaming behind as one continuous shape; several quick strides, then it brakes with its front paws planted, the hind legs coming under it, and stops, standing still in exactly the same pose as at the start, facing right."),
-    "turn": ("stand", "stand-mirror", 4, "The cat from the start image turns around by walking a tight U-turn on the spot: it lifts and sets down each paw in small clear steps, the front legs stepping round first and the hind legs following, the head leading the turn, so that the body swings round step by step, never spinning or gliding on its paws. It ends standing still facing left in exactly the pose of the last frame."),
-    "sit-down": ("stand", None, 4, "The cat from the start image sits down on the floor: the hind legs fold, the rump lowers to the ground, the front legs stay straight, the back becomes upright; it ends sitting upright and completely still, the tail curled around its feet, facing right."),
-    "sit-idle": ("sit", "sit", 4, "The cat sits perfectly still and calm, breathing very gently: the chest rises and falls slightly, the tail tip twitches once, one ear flicks once; otherwise it does not move, and it ends in exactly the same pose as at the start."),
-    "sit-lick": ("sit", "sit", 5, "The cat sits and licks its front paw: it lifts one front paw to its mouth and licks it several times with a small repeated movement of the head, then lowers the paw and sits still in exactly the same pose as at the start."),
-    "lie-down": ("sit", None, 4, "The cat from the start image lies down on the floor: it lowers its chest and body to the ground, the front paws folded under it, the belly resting on the floor, the head held up, the tail curled along its body; it ends lying completely still, facing right."),
-    "lie-idle": ("lie", "lie", 4, "The cat lies still on the floor, breathing slowly: the body rises and falls very slightly, the tail tip flicks once, one ear twitches once; otherwise it does not move, and it ends in exactly the same pose as at the start."),
-}
-NODE_FROM = {"sit": "sit-down", "lie": "lie-down"}  # pose = last frame of this clip
-
-# action -> how it is cut. fps for one-shots and cycles; gaits take theirs from the loop.
-ACTIONS = {
-    "walk": dict(kind="gait", clip="walk", n=8),
-    "run": dict(kind="gait", clip="run", n=8),
-    "turn": dict(kind="oneshot", clip="turn", fps=12, seconds=1.2),
-    "sit-down": dict(kind="oneshot", clip="sit-down", fps=10, seconds=1.4),
-    "sit-idle": dict(kind="cycle", clip="sit-idle", n=12),
-    "sit-lick": dict(kind="cycle", clip="sit-lick", n=30),
-    "lie-down": dict(kind="oneshot", clip="lie-down", fps=10, seconds=1.4),
-    "lie-idle": dict(kind="cycle", clip="lie-idle", n=12),
-}
-
-COATS = {
-    "orange tabby": ("#8F4A12", "#D9822B", "#F3C48A"),
-    "grey tabby": ("#4B5058", "#8A8F98", "#C9CDD3"),
-    "black": ("#101012", "#2B2B30", "#55555E"),
-    "cream": ("#B89A66", "#E8D3A9", "#F7ECD3"),
-}
+SPECIES = {"cat": CAT, "rabbit": RABBIT}
+SP: Species = CAT  # the animal this run makes; main() sets it before any command
 
 
 # ---------------------------------------------------------------- HTTP
@@ -150,10 +325,27 @@ def data_url(img: Image.Image) -> str:
 # ---------------------------------------------------------------- masks and geometry
 
 
-def chroma(rgb: np.ndarray) -> np.ndarray:
+def hsv_of(rgb: np.ndarray) -> np.ndarray:
+    """Hue in degrees, saturation and value in PIL's 0-255."""
     hsv = np.asarray(Image.fromarray(rgb).convert("HSV")).astype(float)
-    hue = hsv[..., 0] * 360 / 255
-    return (np.abs(hue - 120) <= 22) & (hsv[..., 1] >= 77) & (hsv[..., 2] >= 77)
+    hsv[..., 0] *= 360 / 255
+    return hsv
+
+
+def chroma(rgb: np.ndarray) -> np.ndarray:
+    hsv = hsv_of(rgb)
+    off = np.abs((hsv[..., 0] - SP.key_hue + 180) % 360 - 180)  # degrees from the key's hue, either way round
+    return (off <= 22) & (hsv[..., 1] >= SP.key_sat) & (hsv[..., 2] >= 77)
+
+
+def hued(rgb: np.ndarray) -> list[np.ndarray]:
+    """One mask per fixed tone: the pixels saturated enough in its hue range.
+    None for an animal without a prop, whose every pixel is a coat grey."""
+    if not SP.hues:
+        return []
+    hsv = hsv_of(rgb)
+    strong = (hsv[..., 1] >= HUE_SAT) & (hsv[..., 2] >= 77)
+    return [strong & (hsv[..., 0] >= lo) & (hsv[..., 0] <= hi) for lo, hi in SP.hues.values()]
 
 
 def largest(mask: np.ndarray) -> np.ndarray:
@@ -170,27 +362,34 @@ def lum(rgb: np.ndarray) -> np.ndarray:
 
 
 def normalize(img: Image.Image) -> Image.Image:
-    """Exact key everywhere but the cat (fill + outline)."""
+    """Exact key everywhere but the animal (fill + outline). A prop lying apart
+    from it, with its own outline, is another piece and goes too."""
     a = np.asarray(img.convert("RGB")).copy()
-    a[~largest(~chroma(a))] = KEY
+    a[~largest(~chroma(a))] = SP.key
     return Image.fromarray(a)
 
 
 def fill_mask(rgb: np.ndarray) -> np.ndarray:
-    """The cat's own tones, outline and key removed, largest piece."""
+    """The animal's own tones, outline and key removed, largest piece."""
     return largest(~chroma(rgb) & (lum(rgb) < T_OUT))
 
 
 def make_canvas(still: Image.Image) -> Image.Image:
-    """Square canvas: cat 50 % of the width, feet at 80 %, room for the stride
-    (0.15 of its height in front, 0.25 behind: sprite-gen GAIT_ROOM)."""
+    """Square canvas: the animal at its share of the width (cat: 50 %) or of the
+    height, feet at 80 %, room for the stride (0.15 of its height in front, 0.25
+    behind: sprite-gen GAIT_ROOM)."""
     a = np.asarray(still.convert("RGB"))
     ys, xs = np.nonzero(largest(~chroma(a)))
     cat = still.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
-    w = round(SIDE * 0.5)
-    h = round(cat.height * w / cat.width)
+    side, share = SP.fit
+    if side == "width":
+        w = round(SIDE * share)
+        h = round(cat.height * w / cat.width)
+    else:
+        h = round(SIDE * share)
+        w = round(cat.width * h / cat.height)
     cat = cat.resize((w, h), Image.LANCZOS)
-    canvas = Image.new("RGB", (SIDE, SIDE), KEY)
+    canvas = Image.new("RGB", (SIDE, SIDE), SP.key)
     x = round(0.25 * h + (SIDE - w - 0.4 * h) / 2)
     canvas.paste(cat, (x, round(SIDE * 0.8) - h))
     return normalize(canvas)
@@ -199,18 +398,21 @@ def make_canvas(still: Image.Image) -> Image.Image:
 def mirror_about(img: Image.Image, cx: float) -> Image.Image:
     """Mirror about the vertical line x = cx, keeping the canvas size."""
     flipped = ImageOps.mirror(img)
-    out = Image.new("RGB", img.size, KEY)
+    out = Image.new("RGB", img.size, SP.key)
     out.paste(flipped, (round(2 * cx - img.width), 0))
     return out
 
 
 def geometry(stand: Image.Image) -> dict:
-    """Grid placement and tone thresholds, from the standing still."""
+    """Grid placement and tone thresholds, from the base still. The greys'
+    thresholds come from the coat alone: a prop's colours are told by hue."""
     a = np.asarray(stand)
     fill = fill_mask(a)
     ys, xs = np.nonzero(fill)
-    cell = (ys.max() + 1 - ys.min()) / STAND_ROWS
+    cell = (ys.max() + 1 - ys.min()) / SP.stand_rows
     inner = ndimage.binary_erosion(fill, iterations=2)
+    for m in hued(a):
+        inner &= ~m
     v = lum(a)[inner]
     centres = np.array([70.0, 138.0, 196.0])
     for _ in range(30):
@@ -232,16 +434,20 @@ def area(mask: np.ndarray, g: dict) -> np.ndarray:
 
 def classify(rgb: np.ndarray, g: dict) -> np.ndarray:
     """One frame -> (ROWS, COLS) int8: -1 empty, else tone index. Coverage comes
-    from the whole cat; the tone vote from its eroded interior, so the white
+    from the whole animal; the tone vote from its eroded interior, so the white
     outline blended into the edge never reads as the light tone. A thin part
     (the tail) covers too little of each cell to pass COVER and breaks into
-    dashes: a cell at a third of COVER is kept when it touches the cat."""
+    dashes: a cell at a third of COVER is kept when it touches the animal. A
+    prop's pixels vote for its own tones, every other pixel for a grey."""
     fill = fill_mask(rgb)
     inner = ndimage.binary_erosion(fill, iterations=2)
     v = lum(rgb)
     b1, b2 = g["bounds"]
+    props = hued(rgb)
+    grey = ~np.logical_or.reduce(props) if props else np.ones_like(fill)
     cover = area(fill, g)
-    votes = np.stack([area(inner & m, g) for m in (v < b1, (v >= b1) & (v < b2), v >= b2)])
+    bands = (v < b1, (v >= b1) & (v < b2), v >= b2)
+    votes = np.stack([area(inner & grey & m, g) for m in bands] + [area(inner & m, g) for m in props])
     tone = np.where(votes.sum(0) > 0, votes.argmax(0), 1)
     on = cover >= COVER
     for _ in range(2):  # a gap of up to two weak cells in a row
@@ -260,13 +466,164 @@ def vote(stack: list[np.ndarray]) -> np.ndarray:
     """Majority over neighbouring frames: removes single-frame flicker."""
     st = np.stack(stack)
     on = (st >= 0).sum(0) >= (len(stack) // 2 + 1)
-    counts = np.stack([(st == t).sum(0) for t in range(3)])
+    counts = np.stack([(st == t).sum(0) for t in range(len(SP.tones))])
     return drop_isolated(np.where(on, counts.argmax(0), -1).astype(np.int8))
 
 
 def diff(a: np.ndarray, b: np.ndarray) -> float:
     union = ((a >= 0) | (b >= 0)).sum()
     return float((a != b).sum() / max(1, union))
+
+
+# ---------------------------------------------------------------- the prop (the rabbit's carrot)
+
+TUMBLE_FRAMES = 8  # the carrot's turn through the air, one frame per 45 degrees
+PROP_GAP = 1.5  # cells between the animal's front and the prop lying before it: never one piece
+
+
+def prop_mask(rgb: np.ndarray) -> np.ndarray:
+    """Pixels of the prop's own colours, wherever they are."""
+    return np.logical_or.reduce(hued(rgb))
+
+
+def prop_cells(grid: np.ndarray) -> np.ndarray:
+    return grid >= len(COAT_TONES)
+
+
+def prop_length(still: Image.Image) -> float:
+    """The prop's length in the still, video px: its extent along its own long
+    axis. A paw across its middle hides pixels, not its two ends."""
+    ys, xs = np.nonzero(prop_mask(np.asarray(still)))
+    if len(xs) < 50:
+        raise RuntimeError(f"the {SP.noun} still shows no {'/'.join(SP.hues)}: pick another candidate")
+    pts = np.stack([xs, ys], 1).astype(float)
+    pts -= pts.mean(0)
+    axis = np.linalg.svd(pts, full_matrices=False)[2][0]
+    proj = pts @ axis
+    return float(proj.max() - proj.min())
+
+
+def make_prop(cand: Image.Image, length: float) -> Image.Image:
+    """The prop candidate cut to itself (fill and outline), scaled so its own
+    colours span `length` px end to end, as it lies: horizontally."""
+    a = np.asarray(normalize(cand))
+    ys, xs = np.nonzero(~chroma(a))
+    img = Image.fromarray(a).crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+    pxs = np.nonzero(prop_mask(np.asarray(img)).any(0))[0]
+    scale = length / (pxs.max() + 1 - pxs.min())
+    return normalize(img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS))
+
+
+def place_prop(base: Image.Image, prop: Image.Image, g: dict) -> tuple[Image.Image, tuple[float, float]]:
+    """`base` with the prop lying on the floor just ahead of the animal's front
+    paws, clear of the animal so the two stay apart (a lowered head may reach
+    over it), inside the cell; and the prop's centre, video px."""
+    a = np.asarray(base)
+    p = np.asarray(prop)
+    fill_rows = np.nonzero(fill_mask(p).any(1))[0]
+    y = round(g["floor"]) - int(fill_rows.max() + 1)
+    gap = round(PROP_GAP * g["cell"])
+    band = largest(~chroma(a))[max(0, y - gap) : y + prop.height + gap]
+    x = int(np.nonzero(band.any(0))[0].max()) + 1 + gap
+    if x + prop.width > box(g)[2]:
+        raise RuntimeError(f"the {SP.prop} lying before {SP.noun} leaves the cell: a shorter {SP.prop} or another pose")
+    out = base.copy()
+    out.paste(prop, (x, y), Image.fromarray(((~chroma(p)) * 255).astype(np.uint8), "L"))
+    return out, (x + prop.width / 2, y + prop.height / 2)
+
+
+def prop_canvas(prop: Image.Image, centre: tuple[float, float], angle: float = 0.0) -> np.ndarray:
+    """The prop alone, turned `angle` degrees anticlockwise about its centre,
+    with that centre at `centre`."""
+    im = prop if angle == 0 else normalize(prop.rotate(angle, Image.BICUBIC, expand=True, fillcolor=SP.key))
+    canvas = Image.new("RGB", (SIDE, SIDE), SP.key)
+    canvas.paste(im, (round(centre[0] - im.width / 2), round(centre[1] - im.height / 2)))
+    return np.asarray(normalize(canvas))
+
+
+def leaf_angle(grid: np.ndarray) -> float | None:
+    """Which way the carrot's leaves point from its middle, degrees anticlockwise
+    from the right (rows run downward); None with no leaves to see."""
+    prop = prop_cells(grid)
+    leaf = grid == SP.tones.index("leaf")
+    if not leaf.any() or not prop.any():
+        return None
+    py, px = np.nonzero(prop)
+    ly, lx = np.nonzero(leaf)
+    return float(np.degrees(np.arctan2(-(ly.mean() - py.mean()), lx.mean() - px.mean())))
+
+
+def centre_of(cells: np.ndarray) -> list[float]:
+    ys, xs = np.nonzero(cells)
+    return [round(float(xs.mean() + 0.5), 2), round(float(ys.mean() + 0.5), 2)]
+
+
+def without_prop(grid: np.ndarray) -> np.ndarray:
+    """The animal alone: the prop's cells emptied, a hole it leaves inside the
+    body filled with the body tone (the carrot was in front of the chest)."""
+    body = (grid >= 0) & ~prop_cells(grid)
+    out = np.where(body, grid, -1).astype(np.int8)
+    holes = ndimage.binary_fill_holes(body) & ~body
+    out[holes] = COAT_TONES.index("body")
+    return drop_isolated(out)
+
+
+def prop_rows(out: Path, g: dict) -> dict:
+    """The carrot's own rows, cut from its still exactly where the pick-up
+    finds it: `rest` lies on the floor in the rabbit's cell, `tumble` turns
+    about the same centre, raised a whole number of cells so every turn clears
+    the floor and its first frame is `rest` moved up, pixel for pixel."""
+    prop = Image.open(out / "prop.png").convert("RGB")
+    centre = tuple(json.loads((out / "prop.json").read_text())["centre"])
+    rest = drop_isolated(classify(prop_canvas(prop, centre), g))
+    pivot = [(centre[0] - box(g)[0]) / g["cell"], (centre[1] - box(g)[1]) / g["cell"]]
+    reach = np.hypot(prop.width, prop.height) / 2 / g["cell"]
+    up = max(0, int(np.ceil(pivot[1] + reach - ROWS)))
+    if pivot[1] - up - reach < 0:
+        raise RuntimeError("the carrot is too long to turn inside one cell")
+    gt = dict(g, floor=g["floor"] + up * g["cell"])
+    if box(gt)[3] > SIDE:
+        raise RuntimeError("the raised cell leaves the canvas")
+    tumble = [drop_isolated(classify(prop_canvas(prop, centre, 360 * k / TUMBLE_FRAMES), gt))
+              for k in range(TUMBLE_FRAMES)]
+
+    def low(grid: np.ndarray, y: float) -> float:
+        """Cells from the centre down to the bottom of the lowest carrot cell:
+        how far above the floor the centre must stay for this frame."""
+        return round(float(np.nonzero((grid >= 0).any(1))[0].max() + 1 - y), 2)
+
+    return dict(rest=rest, tumble=tumble, pivot=[round(pivot[0], 2), round(pivot[1], 2)],
+                tumble_pivot=[round(pivot[0], 2), round(pivot[1] - up, 2)],
+                rest_low=low(rest, pivot[1]), tumble_low=[low(t, pivot[1] - up) for t in tumble])
+
+
+def cut_release(frames: list[np.ndarray], held: int, tumble: list[np.ndarray]) -> tuple[list[np.ndarray], dict]:
+    """The frame from which the carrot is no longer in the rabbit's paws, where
+    it was just before (its centre, cell px) and the tumble frame that matches
+    its turn then. From that frame on the page draws the carrot; any of it left
+    in the rabbit's frames (a carrot passing in front of the body) goes."""
+    counts = [int(prop_cells(f).sum()) for f in frames]
+    r = next((i for i in range(1, len(frames)) if all(c < 0.25 * held for c in counts[i:])), None)
+    if r is None:
+        raise RuntimeError(f"the carrot never leaves the rabbit in the drop (cells per frame {counts}): regenerate it")
+    before = frames[r - 1]
+    want = leaf_angle(before)
+    turn = 0
+    if want is not None:
+        gaps = [abs((leaf_angle(t) - want + 180) % 360 - 180) if leaf_angle(t) is not None else 360 for t in tumble]
+        turn = int(np.argmin(gaps))
+    cut = frames[:r] + [without_prop(f) for f in frames[r:]]
+    return cut, dict(frame=r, pivot=centre_of(prop_cells(before)), turn=turn)
+
+
+def cut_grab(frames: list[np.ndarray], held: int) -> tuple[list[np.ndarray], int]:
+    """The frame from which the rabbit has its carrot back: until then the page
+    draws it lying on the floor, and the rabbit's frames hold none of it."""
+    counts = [int(prop_cells(f).sum()) for f in frames]
+    k = next((i for i in range(len(frames)) if counts[i] >= 0.5 * held and all(c >= 0.25 * held for c in counts[i:])), None)
+    if k is None:
+        raise RuntimeError(f"the rabbit never holds the carrot in the pick-up (cells per frame {counts}): regenerate it")
+    return [without_prop(f) for f in frames[:k]] + frames[k:], k
 
 
 # ---------------------------------------------------------------- video
@@ -280,12 +637,12 @@ def read_frames(clip: Path) -> list[np.ndarray]:
 
 
 def submit(key: str, name: str, nodes: dict[str, Image.Image], seed: int) -> str:
-    first, last, seconds, prompt = CLIPS[name]
+    first, last, seconds, prompt = SP.clips[name]
     frames = [{"type": "image_url", "image_url": {"url": data_url(nodes[first])}, "frame_type": "first_frame"}]
     if last:
         frames.append({"type": "image_url", "image_url": {"url": data_url(nodes[last])}, "frame_type": "last_frame"})
     job = call(key, "POST", "/videos", {
-        "model": VIDEO_MODEL, "prompt": prompt + COMMON, "duration": seconds, "size": f"{SIDE}x{SIDE}",
+        "model": VIDEO_MODEL, "prompt": prompt + SP.common, "duration": seconds, "size": f"{SIDE}x{SIDE}",
         "seed": seed, "generate_audio": False, "frame_images": frames,
     })
     return job["id"]
@@ -316,7 +673,7 @@ def collect(key: str, jobs: dict[str, str], dest: Path, limit: float = 480) -> d
     for name, jid in pending.items():
         # Still billing upstream even though we stop waiting: charge the estimate.
         print(f"  {name}: still {jid} after {limit:.0f}s, abandoned", file=sys.stderr)
-        cost[name] = 0.104 * CLIPS[name][2]
+        cost[name] = 0.104 * SP.clips[name][2]
     return cost
 
 
@@ -543,31 +900,32 @@ PITCH_X, PITCH_Y = COLS + 2 * GUTTER, ROWS + 2 * GUTTER
 
 def write_atlas(rows: list[tuple[str, list[np.ndarray]]], out: Path) -> tuple[int, int]:
     width, height = max(len(f) for _, f in rows) * PITCH_X, len(rows) * PITCH_Y
-    for t, name in enumerate(TONES):
+    for t, name in enumerate(SP.tones):
         d = []
         for r, (_, frames) in enumerate(rows):
             for c, g in enumerate(frames):
                 ox, oy = c * PITCH_X + GUTTER, r * PITCH_Y + GUTTER
                 d += [f"M{ox + x} {oy + y}h{w}v1h-{w}z" for x, y, w in runs(g == t)]
-        (out / f"atlas-{name}.svg").write_text(
+        (out / f"{SP.atlas}-{name}.svg").write_text(
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
             f'shape-rendering="crispEdges"><path fill="#fff" d="{"".join(d)}"/></svg>\n')
     return width, height
 
 
 def render(frames: list[np.ndarray], coat: tuple[str, str, str], scale: int = 4) -> list[Image.Image]:
-    pal = [tuple(int(c[i : i + 2], 16) for i in (1, 3, 5)) + (255,) for c in coat]
+    """The frames painted in `coat`, a fixed tone in its own paint."""
+    pal = [tuple(int(c[i : i + 2], 16) for i in (1, 3, 5)) + (255,) for c in (*coat, *SP.paints.values())]
     out = []
     for g in frames:
         rgba = np.zeros((ROWS, COLS, 4), np.uint8)
-        for t in range(3):
+        for t in range(len(pal)):
             rgba[g == t] = pal[t]
         out.append(Image.fromarray(rgba, "RGBA").resize((COLS * scale, ROWS * scale), Image.NEAREST))
     return out
 
 
 def preview(rows: list[tuple[str, list[np.ndarray]]], out: Path) -> None:
-    coat = COATS["orange tabby"]
+    coat = SP.coats[SP.preview_coat]
     scale = 3
     width = max(len(f) for _, f in rows) * COLS * scale
     sheet = Image.new("RGBA", (width, len(rows) * ROWS * scale), (245, 245, 245, 255))
@@ -587,36 +945,68 @@ def need_key() -> str:
     return key
 
 
+def generate_still(key: str, prompt: str, dest: Path) -> float:
+    res = call(key, "POST", "/images", {"model": STILL_MODEL, "prompt": prompt, "n": 1, "aspect_ratio": "1:1", "resolution": "1K"})
+    Image.open(io.BytesIO(base64.b64decode(res["data"][0]["b64_json"]))).convert("RGB").save(dest)
+    return float((res.get("usage") or {}).get("cost") or 0)
+
+
 def cmd_stand(args) -> None:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
+    if args.prop and not SP.prop_prompt:
+        sys.exit(f"the {SP.noun} has no prop")
+    if args.prop and args.use is not None:
+        # The carrot's size is the one in the rabbit's paws: the pick-up and the
+        # tumble show this image, the hold-idle the still's own carrot.
+        base = Image.open(out / f"{SP.base}.png").convert("RGB")
+        prop = make_prop(Image.open(out / f"prop-cand-{args.use}.png").convert("RGB"), prop_length(base))
+        prop.save(out / "prop.png")
+        print(f"prop.png: {prop.width}x{prop.height} px")
+        return
     if args.use is not None:
-        still = Image.open(out / f"stand-cand-{args.use}.png").convert("RGB")
+        still = Image.open(out / f"{SP.base}-cand-{args.use}.png").convert("RGB")
         canvas = make_canvas(normalize(still))
-        canvas.save(out / "stand.png")
+        canvas.save(out / f"{SP.base}.png")
         g = geometry(canvas)
         (out / "geometry.json").write_text(json.dumps(g, indent=2))
-        print(f"stand.png + geometry.json: {g}")
+        print(f"{SP.base}.png + geometry.json: {g}")
         return
     key = need_key()
-    spent = 0.0
-    for i in range(args.n):
-        res = call(key, "POST", "/images", {"model": STILL_MODEL, "prompt": STILL_PROMPT, "n": 1, "aspect_ratio": "1:1", "resolution": "1K"})
-        Image.open(io.BytesIO(base64.b64decode(res["data"][0]["b64_json"]))).convert("RGB").save(out / f"stand-cand-{i}.png")
-        spent += float((res.get("usage") or {}).get("cost") or 0)
+    prompt, stem = (SP.prop_prompt, "prop") if args.prop else (SP.still_prompt, SP.base)
+    spent = sum(generate_still(key, prompt, out / f"{stem}-cand-{i}.png") for i in range(args.n))
     print(f"{args.n} candidates in {out}; ${spent:.3f}")
 
 
 def load_nodes(out: Path) -> dict[str, Image.Image]:
     nodes = {}
-    if (out / "stand.png").exists():
-        nodes["stand"] = Image.open(out / "stand.png").convert("RGB")
-        g = json.loads((out / "geometry.json").read_text())
-        nodes["stand-mirror"] = mirror_about(nodes["stand"], g["cx"])
-    for node in NODE_FROM:
+    for node in (SP.base, *SP.node_from, *SP.composites):
         if (out / f"{node}.png").exists():
             nodes[node] = Image.open(out / f"{node}.png").convert("RGB")
+    if nodes:
+        g = json.loads((out / "geometry.json").read_text())
+        for mirrored, src in SP.mirror.items():
+            if src in nodes:
+                nodes[mirrored] = mirror_about(nodes[src], g["cx"])
     return nodes
+
+
+def derive_nodes(out: Path) -> None:
+    """Poses that are cut, not generated: the last frame of the clip that gets
+    there, and a pose with the prop laid before it (the pick-up's start)."""
+    for node, src in SP.node_from.items():
+        clip = out / "clips" / f"{src}.mp4"
+        if not (out / f"{node}.png").exists() and clip.exists():
+            normalize(Image.fromarray(read_frames(clip)[-1])).save(out / f"{node}.png")
+            print(f"pose {node}: last frame of {src}")
+    for node, src in SP.composites.items():
+        if not (out / f"{node}.png").exists() and (out / f"{src}.png").exists() and (out / "prop.png").exists():
+            g = json.loads((out / "geometry.json").read_text())
+            img, centre = place_prop(Image.open(out / f"{src}.png").convert("RGB"),
+                                     Image.open(out / "prop.png").convert("RGB"), g)
+            img.save(out / f"{node}.png")
+            (out / "prop.json").write_text(json.dumps({"centre": centre}))
+            print(f"pose {node}: {src} with the {SP.prop} before it")
 
 
 def cmd_clips(args) -> None:
@@ -624,38 +1014,38 @@ def cmd_clips(args) -> None:
     clips.mkdir(exist_ok=True)
     for name in args.redo or []:
         (clips / f"{name}.mp4").unlink(missing_ok=True)
-        # A pose cut from this clip, and every clip that starts on it, is stale.
-        for node, src in NODE_FROM.items():
-            if src == name:
-                (out / f"{node}.png").unlink(missing_ok=True)
-                for dep, (first, _last, _s, _p) in CLIPS.items():
-                    if first == node:
-                        (clips / f"{dep}.mp4").unlink(missing_ok=True)
+        # A pose cut from this clip, a pose built on it, and every clip that
+        # starts or ends on one of them is stale.
+        stale = {node for node, src in SP.node_from.items() if src == name}
+        stale |= {node for node, src in SP.composites.items() if src in stale}
+        for node in stale:
+            (out / f"{node}.png").unlink(missing_ok=True)
+        stale |= {m for m, src in SP.mirror.items() if src in stale}
+        for dep, (first, last, _s, _p) in SP.clips.items():
+            if first in stale or last in stale:
+                (clips / f"{dep}.mp4").unlink(missing_ok=True)
     key, spent = need_key(), 0.0
-    only = set(args.only) if args.only else set(CLIPS)
+    only = set(args.only) if args.only else set(SP.clips)
     tries: dict[str, int] = {}
     while True:
+        derive_nodes(out)
         nodes = load_nodes(out)
-        for node, src in NODE_FROM.items():
-            if node not in nodes and (clips / f"{src}.mp4").exists():
-                last = normalize(Image.fromarray(read_frames(clips / f"{src}.mp4")[-1]))
-                last.save(out / f"{node}.png")
-                nodes[node] = last
-                print(f"pose {node}: last frame of {src}")
-        ready = [n for n in CLIPS if n in only and not (clips / f"{n}.mp4").exists() and tries.get(n, 0) < 2
-                 and CLIPS[n][0] in nodes and (CLIPS[n][1] in nodes or CLIPS[n][1] is None)]
+        ready = [n for n in SP.clips if n in only and not (clips / f"{n}.mp4").exists() and tries.get(n, 0) < 2
+                 and SP.clips[n][0] in nodes and (SP.clips[n][1] in nodes or SP.clips[n][1] is None)]
         if not ready:
             break
-        est = sum(0.104 * CLIPS[n][2] for n in ready)
+        est = sum(0.104 * SP.clips[n][2] for n in ready)
         if spent + est > args.budget:
             sys.exit(f"stopping: wave of {ready} would exceed the ${args.budget} budget (spent ${spent:.2f})")
         print(f"wave: {ready} (~${est:.2f})", flush=True)
         jobs = {}
         for n in ready:
             tries[n] = tries.get(n, 0) + 1
-            jobs[n] = submit(key, n, nodes, args.seed + list(CLIPS).index(n) + 50 * (tries[n] - 1))
+            jobs[n] = submit(key, n, nodes, args.seed + list(SP.clips).index(n) + 50 * (tries[n] - 1))
         spent += sum(collect(key, jobs, clips).values())
-    left = [n for n in CLIPS if n in only and not (clips / f"{n}.mp4").exists()]
+    left = [n for n in SP.clips if n in only and not (clips / f"{n}.mp4").exists()]
+    if SP.composites and not (out / "prop.png").exists():
+        print(f"no prop.png: run stand --prop first; {', '.join(SP.composites)} and the clips from it wait for it")
     print(f"spent ${spent:.3f}; missing: {left or 'none'}")
 
 
@@ -664,14 +1054,20 @@ def build_rows(out: Path, meta: dict | None = None) -> list[tuple[str, list[np.n
     meta = {} if meta is None else meta
     pace: dict[str, float] = {}  # gait -> ground speed settled on, sprite px/s
     g = json.loads((out / "geometry.json").read_text())
-    for node, src in NODE_FROM.items():
-        clip = out / "clips" / f"{src}.mp4"
-        if not (out / f"{node}.png").exists() and clip.exists():
-            normalize(Image.fromarray(read_frames(clip)[-1])).save(out / f"{node}.png")
+    derive_nodes(out)
     nodes = load_nodes(out)
-    canon = {k: classify(np.asarray(v), g) for k, v in nodes.items() if k != "stand-mirror"}
-    canon = {k: drop_isolated(v) for k, v in canon.items()}
-    canon["stand-mirror"] = np.fliplr(canon["stand"]).copy()
+    canon = {k: drop_isolated(classify(np.asarray(v), g)) for k, v in nodes.items() if k not in SP.mirror}
+    for mirrored, src in SP.mirror.items():
+        if src in canon:
+            canon[mirrored] = np.fliplr(canon[src]).copy()
+    # A pose the rabbit reaches without its carrot must show none of it: a
+    # carrot still touching the rabbit in the drop's last frame would stay
+    # in every crouch.
+    for node in (*SP.node_from, *SP.composites):
+        if node in canon and prop_cells(canon[node]).any():
+            raise RuntimeError(f"pose {node} still shows part of the {SP.prop}: redo the clip it comes from")
+    held = int(prop_cells(canon[SP.base]).sum())
+    prop = prop_rows(out, g) if SP.prop and (out / "prop.json").exists() else None
     rows: list[tuple[str, list[np.ndarray]]] = []
 
     def head(g: np.ndarray, faces_right: bool = True) -> list[int]:
@@ -692,28 +1088,28 @@ def build_rows(out: Path, meta: dict | None = None) -> list[tuple[str, list[np.n
         rows.append((name, frames))
         # A clip that ends in the mirrored pose faces right for its first half
         # and left for its second; every other clip faces right throughout.
-        turns = dst == "stand-mirror"
+        turns = dst in SP.mirror
         heads = [head(f, not (turns and i >= len(frames) / 2)) for i, f in enumerate(frames)]
         meta[name] = dict(row=len(rows) - 1, frames=len(frames), fps=fps, loop=loop, **{"from": src, "to": dst},
                           head=heads)
 
-    for name, spec in ACTIONS.items():
+    for name, spec in SP.actions.items():
         clip = out / "clips" / f"{spec['clip']}.mp4"
         if not clip.exists():
             print(f"skip {name}: no clip", file=sys.stderr)
             continue
         frames = read_frames(clip)
         gr = grids_of(frames, g)
-        first, last = CLIPS[spec["clip"]][:2]
-        last = last or next(node for node, src in NODE_FROM.items() if src == spec["clip"])
+        first, last = SP.clips[spec["clip"]][:2]
+        last = last or next(node for node, src in SP.node_from.items() if src == spec["clip"])
         if spec["kind"] == "gait":
             masks = [largest(~chroma(f)) for f in frames]
-            c = cut_gait(gr, spec["n"], canon["stand"], masks, g["cell"])
-            # steps: sprite px the page moves the cat after each frame, so planted paws stay put
+            c = cut_gait(gr, spec["n"], canon[first], masks, g["cell"])
+            # steps: sprite px the page moves the animal after each frame, so planted paws stay put
             parts = {}
-            for part, loop, src, dst in (("intro", False, "stand", f"{name}-loop"),
+            for part, loop, src, dst in (("intro", False, first, f"{name}-loop"),
                                          ("loop", True, f"{name}-loop", f"{name}-loop"),
-                                         ("outro", False, f"{name}-loop", "stand")):
+                                         ("outro", False, f"{name}-loop", first)):
                 key = f"{name}-{part}"
                 add(key, c[part], c["fps"], loop, src, dst)
                 meta[key]["steps"] = c["steps"][part]
@@ -726,32 +1122,48 @@ def build_rows(out: Path, meta: dict | None = None) -> list[tuple[str, list[np.n
             # reads as a cat running in place before it stops.
             loop_m = parts[f"{name}-loop"]
             own = sum(loop_m["steps"]) * loop_m["fps"] / loop_m["frames"]
-            if spec["clip"] != "walk" and "walk" not in pace:
-                raise RuntimeError(f"{name}: the walk clip sets the pace and must be cut first")
-            goal = GAIT_PACE.get(spec["clip"], 1.0) * pace.get("walk", own)
+            if spec["clip"] != SP.pace_ref and SP.pace_ref not in pace:
+                raise RuntimeError(f"{name}: the {SP.pace_ref} clip sets the pace and must be cut first")
+            goal = SP.gait_pace.get(spec["clip"], 1.0) * pace.get(SP.pace_ref, own)
             for k in parts:
                 parts[k]["rate"] = round(goal / own, 3)
             pace[spec["clip"]] = goal
             meta[f"{name}-loop"]["gait"] = c["info"]
         elif spec["kind"] == "oneshot":
             c = cut_oneshot(gr, spec["fps"], spec["seconds"], canon[first], canon[last])
-            add(name, c["frames"], c["fps"], False, first, last)
+            frames, extra = c["frames"], {}
+            if name in SP.releases:
+                if prop is None:
+                    raise RuntimeError(f"{name}: no prop.json, so no {SP.prop} rows to hand the {SP.prop} to")
+                frames, extra["release"] = cut_release(frames, held, prop["tumble"])
+            if name in SP.grabs:
+                frames, extra["grab"] = cut_grab(frames, held)
+            add(name, frames, c["fps"], False, first, last)
             meta[name]["cut"] = c["info"]
-            back = {"sit-down": "stand-up", "lie-down": "get-up"}.get(name)
+            meta[name].update(extra)
+            back = SP.reversals.get(name)
             if back:
-                add(back, list(reversed(c["frames"])), c["fps"], False, last, first)
+                add(back, list(reversed(frames)), c["fps"], False, last, first)
             # Changing pose is the one thing a cat does dozens of times an hour
             # in the strip, and the clip spends most of its frames easing in and
             # out. Played briskly it still reads as a cat sitting down, and a
             # decision change costs half as much time.
             for k in filter(None, (name, back)):
-                meta[k]["rate"] = TRANSITION_RATE.get(k, 1.0)
+                meta[k]["rate"] = SP.transition_rate.get(k, 1.0)
         else:
-            c = cut_cycle(gr, spec["n"], canon[first], CLIPS[spec["clip"]][2])
+            c = cut_cycle(gr, spec["n"], canon[first], SP.clips[spec["clip"]][2])
             add(name, c["frames"], c["fps"], True, first, first)
-    # A cat that stops to think stays on its feet: one still frame of the stand,
-    # so resting does not always cost a sit-down and a stand-up.
-    add("stand-idle", [canon["stand"]], 1, True, "stand", "stand")
+    idle, node = SP.idle
+    add(idle, [canon[node]], 1, True, node, node)
+    if prop is not None:
+        # The page turns the tumble along the carrot's flight so that every
+        # landing is flat: its fps is only what the reviews play it at.
+        add(f"{SP.prop}-tumble", prop["tumble"], 12, True, SP.prop, SP.prop)
+        meta[f"{SP.prop}-tumble"]["pivot"] = prop["tumble_pivot"]
+        meta[f"{SP.prop}-tumble"]["low"] = prop["tumble_low"]
+        add(f"{SP.prop}-rest", [prop["rest"]], 1, True, SP.prop, SP.prop)
+        meta[f"{SP.prop}-rest"]["pivot"] = prop["pivot"]
+        meta[f"{SP.prop}-rest"]["low"] = [prop["rest_low"]]
     return rows
 
 
@@ -759,12 +1171,13 @@ def cmd_build(args) -> None:
     out, meta = args.out, {}
     rows = build_rows(out, meta)
     width, height = write_atlas(rows, out)
-    preview(rows, out / "atlas-preview.png")
+    preview(rows, out / f"{SP.atlas}-preview.png")
     atlas = dict(
         cols=COLS, rows=ROWS, pitch_x=PITCH_X, pitch_y=PITCH_Y, gutter=GUTTER,
-        width=width, height=height, tones=list(TONES),
-        coats={k: dict(zip(TONES, v)) for k, v in COATS.items()}, actions=meta)
-    (out / "atlas.json").write_text(json.dumps(atlas, indent=2))
+        width=width, height=height, tones=list(SP.tones),
+        coats={k: dict(zip(COAT_TONES, v)) for k, v in SP.coats.items()},
+        **({"paints": SP.paints} if SP.paints else {}), actions=meta)
+    (out / f"{SP.atlas}.json").write_text(json.dumps(atlas, indent=2))
     print(f"atlas {width}x{height} sprite px, {len(rows)} rows -> {out}")
     for name, m in meta.items():
         print(f"  {name:14s} {m['frames']:2d} frames @ {m['fps']:5.2f} fps  {m['from']} -> {m['to']}")
@@ -772,20 +1185,28 @@ def cmd_build(args) -> None:
 
 REVIEW_MODEL = "anthropic/claude-fable-5.2"  # #1 multimodal, noometry.com/best/multimodal, Nov 2026
 MOTION_MODEL = "google/gemini-4-argon"  # best-ranked model on that list that takes video input
-MOTION_SYSTEM = (
-    "You review a short pixel-art animation of a cat, played exactly as a website footer plays it, "
-    "against a plain background with a grey floor line. Watch the motion itself. Be strict: paws "
-    "that slide along the floor without lifting, a body that glides or spins on the spot, a pose that "
-    "pops, a limb that teleports, a stride that does not match how far the cat travels, or motion a "
-    "real cat could not make, is a defect. Answer with JSON only."
-)
-REVIEW_SYSTEM = (
-    "You review pixel-art sprite animations of a cat for a website footer. The cat is seen in side "
-    "view. Each image shows numbered frames left to right, in playback order, all aligned on the same "
-    "floor line and the same horizontal anchor. Judge only what is visible. Be strict: a viewer sees "
-    "these at 4x scale, so a pop, a missing limb, a frame that slides, a body part that teleports, or a "
-    "pose that is not physically possible for a cat is a defect. Answer with JSON only."
-)
+
+
+def motion_system() -> str:
+    return (
+        f"You review a short pixel-art animation of a {SP.noun}, played exactly as a website footer plays it, "
+        "against a plain background with a grey floor line. Watch the motion itself. Be strict: paws "
+        "that slide along the floor without lifting, a body that glides or spins on the spot, a pose that "
+        f"pops, a limb that teleports, a stride that does not match how far the {SP.noun} travels, or motion a "
+        f"real {SP.noun} could not make, is a defect. Answer with JSON only."
+    )
+
+
+def review_system() -> str:
+    return (
+        f"You review pixel-art sprite animations of a {SP.noun} for a website footer. The {SP.noun} is seen in side "
+        "view. Each image shows numbered frames left to right, in playback order, all aligned on the same "
+        "floor line and the same horizontal anchor. Judge only what is visible. Be strict: a viewer sees "
+        "these at 4x scale, so a pop, a missing limb, a frame that slides, a body part that teleports, or a "
+        f"pose that is not physically possible for a {SP.noun} is a defect. Answer with JSON only."
+    )
+
+
 REVIEW_SCHEMA = (
     '{"verdict": "ok" | "minor" | "broken", "reads_as": "<what a viewer would think this shows, one '
     'sentence>", "defects": [{"frames": "<e.g. 3-4>", "issue": "<what is wrong>"}], "fix": "<the single '
@@ -812,9 +1233,11 @@ def cmd_review(args) -> None:
     key, out = need_key(), args.out
     acts: dict = {}
     rows = build_rows(out, acts)  # the live cut, so frames and metadata agree
-    coat = COATS["orange tabby"]
+    coat = SP.coats[SP.preview_coat]
     frames = dict(rows)
-    node = lambda n: "stand" if n == "stand-mirror" else n
+    # A mirrored pose is its node seen from the other side; a pose with the
+    # prop before it is its node too, the prop being the page's.
+    node = lambda n: SP.mirror.get(n) or SP.composites.get(n) or n
     rdir = out / "review"
     rdir.mkdir(exist_ok=True)
     items = []
@@ -825,9 +1248,7 @@ def cmd_review(args) -> None:
         fr = frames[name]
         what = (f'Animation "{name}" ({m["frames"]} frames at {m["fps"]} fps, '
                 f'{"loops" if m["loop"] else "plays once"}), from pose "{m["from"]}" to pose "{m["to"]}".')
-        if name == "turn":
-            what += (" It must read as the cat turning around in place to face the other way. After the "
-                     "last frame the page mirrors the sprite, so the last frame must already face left.")
+        what += SP.notes.get(name, "")
         if m["loop"] and len(fr) >= 4:
             tail, head = fr[-3:], fr[:3]
             labels = [f"{len(fr) - len(tail) + i + 1}" for i in range(len(tail))] + [f"{i + 1}" for i in range(len(head))]
@@ -836,10 +1257,10 @@ def cmd_review(args) -> None:
         items.append((f"anim-{name}", strip(fr, coat, [str(i + 1) for i in range(len(fr))]), what))
     for a, ma in acts.items():
         for b, mb in acts.items():
-            if a == b or mb["from"] != node(ma["to"]) or not (keep(a) or keep(b)):
+            if a == b or node(mb["from"]) != node(ma["to"]) or not (keep(a) or keep(b)):
                 continue
             tail, head = frames[a][-3:], frames[b][:3]
-            if ma["to"] == "stand-mirror":  # the page mirrors what follows a turn
+            if ma["to"] in SP.mirror:  # the page mirrors what follows a turn
                 head = [np.fliplr(f) for f in head]
             na = len(frames[a])
             labels = [f"{a} {na - len(tail) + i + 1}" for i in range(len(tail))] + [f"{b} {i + 1}" for i in range(len(head))]
@@ -861,7 +1282,7 @@ def cmd_review(args) -> None:
         name, im, what = item
         im.save(rdir / f"{name}.png")
         body = {"model": REVIEW_MODEL, "max_tokens": 4000, "messages": [
-            {"role": "system", "content": REVIEW_SYSTEM},
+            {"role": "system", "content": review_system()},
             {"role": "user", "content": [
                 {"type": "text", "text": what + "\nReply with JSON of this shape: " + REVIEW_SCHEMA},
                 {"type": "image_url", "image_url": {"url": data_url(im)}}]}]}
@@ -870,7 +1291,7 @@ def cmd_review(args) -> None:
     def watch(item):
         name, clip, what = item
         body = {"model": MOTION_MODEL, "max_tokens": 4000, "messages": [
-            {"role": "system", "content": MOTION_SYSTEM},
+            {"role": "system", "content": motion_system()},
             {"role": "user", "content": [
                 {"type": "text", "text": what + "\nReply with JSON of this shape: " + REVIEW_SCHEMA.replace(
                     '"<e.g. 3-4>"', '"<seconds, e.g. 0.4-0.8>"')},
@@ -887,7 +1308,7 @@ def cmd_review(args) -> None:
         what = (f'Animation "{name}", from pose "{m["from"]}" to pose "{m["to"]}"'
                 f'{", looped three times" if m["loop"] else ", played once between two short holds"}.')
         if name == "turn":
-            what += " It must read as the cat turning round to face the other way by stepping, not spinning."
+            what += f" It must read as the {SP.noun} turning round to face the other way by stepping, not spinning."
         motion.append((f"motion-{name}", clip, what))
     # The transitions are what breaks: a part alone can read fine while the
     # chain stand -> run-up -> loop -> braking -> stand slides or treads in
@@ -900,12 +1321,15 @@ def cmd_review(args) -> None:
         clip = rdir / f"motion-gait-{gait}.mp4"
         chain(frames, acts, parts, coat, clip)
         motion.append((f"motion-gait-{gait}", clip,
-                       f'The whole "{gait}" gait as the page plays it: a standing hold, the start ("{gait}-intro"), '
-                       f'the loop three times, the stop ("{gait}-outro"), a standing hold. Judge the two transitions '
+                       f'The whole "{gait}" gait as the page plays it: a {SP.pose_word} hold, the start ("{gait}-intro"), '
+                       f'the loop three times, the stop ("{gait}-outro"), a {SP.pose_word} hold. Judge the two transitions '
                        f"above all: at the start and at the stop, do the paws stay planted on the floor line while the "
-                       f"body gathers or settles, with no slide and no treading in place? Does the distance the cat "
+                       f"body gathers or settles, with no slide and no treading in place? Does the distance the {SP.noun} "
                        f"travels match its strides throughout, with no speed-up or slow-down at a join?"))
-
+    # A recording of the page itself (the engine chaining every row, the prop
+    # drawn by the page): the one place the whole behaviour can be seen.
+    if args.page:
+        motion.append(("motion-page", args.page, SP.page_note))
 
     with ThreadPoolExecutor(8) as pool:
         results = dict(pool.map(ask, items)) | dict(pool.map(watch, motion))
@@ -989,11 +1413,13 @@ def chain(frames: dict, acts: dict, parts: list[str], coat, dest: Path, scale: i
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--out", type=Path, default=Path(".work"))
+    ap.add_argument("--animal", choices=sorted(SPECIES), default="cat")
+    ap.add_argument("--out", type=Path, help="work folder; .work for the cat, .work/<animal> for another")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("stand")
     s.add_argument("--n", type=int, default=3)
     s.add_argument("--use", type=int)
+    s.add_argument("--prop", action="store_true", help="the prop's still (the carrot), not the animal's")
     c = sub.add_parser("clips")
     c.add_argument("--only", nargs="+")
     c.add_argument("--redo", nargs="+")
@@ -1003,7 +1429,12 @@ def main() -> int:
     sub.add_parser("build")
     r = sub.add_parser("review")
     r.add_argument("--only", nargs="+", help="action names; judges them and the joins that touch them")
+    r.add_argument("--page", type=Path, help="a recording of the page playing the animal, judged in motion as a whole")
     args = ap.parse_args()
+    global SP
+    SP = SPECIES[args.animal]
+    if args.out is None:
+        args.out = Path(".work") if args.animal == "cat" else Path(".work") / args.animal
     {"stand": cmd_stand, "clips": cmd_clips, "build": cmd_build, "review": cmd_review}[args.cmd](args)
     return 0
 

@@ -2,8 +2,18 @@ import { z } from 'zod';
 
 import type { Atlas, Knobs, Tone } from './cat-brain.js';
 
-/** One cat of the strip; `knobs` (personality) defaults by position. */
-export type CatSpec = { name: string; color: string; knobs?: Knobs };
+/** What walks the strip: a cat (the default) or a rabbit with its carrot. */
+export type Animal = 'cat' | 'rabbit';
+/**
+ * One animal of the strip; `knobs` (a cat's personality) defaults by
+ * position. A rabbit keeps to its carrot and has no use for knobs.
+ */
+export type CatSpec = {
+  name: string;
+  color: string;
+  knobs?: Knobs;
+  animal?: Animal;
+};
 export type DefaultCat = CatSpec & { knobs: Knobs };
 /** A cat in a roster a host stores and edits; `id` keys its row. */
 export type RosterCat = CatSpec & { id: string };
@@ -23,6 +33,7 @@ const catSpecSchema = z.object({
   name: z.string().max(24),
   color: z.string().regex(/^#[0-9a-f]{6}$/i),
   knobs: knobsSchema.exactOptional(),
+  animal: z.enum(['cat', 'rabbit']).exactOptional(),
 }) satisfies z.ZodType<CatSpec>;
 
 /** What the strip accepts; unknown keys (a host's `id`) are stripped. */

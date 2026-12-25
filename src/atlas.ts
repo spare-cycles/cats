@@ -4,7 +4,7 @@ import type { Atlas } from './cat-brain.js';
 
 const tone = z.string().regex(/^#[0-9a-f]{6}$/i);
 
-/** `atlas.json` as the generator writes it; fields the engine never reads are stripped. */
+/** An atlas as the generator writes it (`atlas.json`, `rabbit.json`); fields the engine never reads are stripped. */
 export const atlasSchema = z.object({
   cols: z.number().int().positive(),
   rows: z.number().int().positive(),
@@ -13,11 +13,13 @@ export const atlasSchema = z.object({
   gutter: z.number().int().nonnegative(),
   width: z.number().int().positive(),
   height: z.number().int().positive(),
-  tones: z.array(z.enum(['dark', 'body', 'light'])),
+  // A tone names its mask file: letters only, so it never reaches outside `assets`.
+  tones: z.array(z.string().regex(/^[a-z]+$/)),
   coats: z.record(
     z.string(),
     z.object({ dark: tone, body: tone, light: tone })
   ),
+  paints: z.record(z.string(), tone).exactOptional(),
   actions: z.record(
     z.string(),
     z.object({
@@ -30,6 +32,16 @@ export const atlasSchema = z.object({
       steps: z.array(z.number()).exactOptional(),
       rate: z.number().positive().exactOptional(),
       head: z.array(z.tuple([z.number(), z.number()])).exactOptional(),
+      release: z
+        .object({
+          frame: z.number().int().nonnegative(),
+          pivot: z.tuple([z.number(), z.number()]),
+          turn: z.number().int().nonnegative(),
+        })
+        .exactOptional(),
+      grab: z.number().int().nonnegative().exactOptional(),
+      pivot: z.tuple([z.number(), z.number()]).exactOptional(),
+      low: z.array(z.number()).exactOptional(),
     })
   ),
 }) satisfies z.ZodType<Atlas>;

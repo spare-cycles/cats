@@ -4,9 +4,13 @@ import {
   type Cat,
   createEngine,
   type Engine,
-  type Tone,
   type World,
 } from './cat-brain.js';
+import {
+  createRabbitEngine,
+  type Rabbit,
+  type RabbitEngine,
+} from './rabbit.js';
 import {
   type CatSpec,
   coatTones,
@@ -24,105 +28,151 @@ const ZONE_MARGIN = 30;
 /** Pixels de sprite par seconde : un pointeur plus rapide fait sursauter un chat voisin. */
 const FLICK = 700;
 const REDUCED = '(prefers-reduced-motion: reduce)';
-const TONES: Tone[] = ['dark', 'body', 'light'];
 /** Espace entre le bas du nom et le haut de la tête, px CSS. */
 const TAG_GAP = 2;
+/** The rabbit's atlas, next to the cats' in `assets`: `rabbit.json`, `rabbit-${tone}.svg`. */
+const RABBIT_ATLAS = 'rabbit';
 
-export type LoadedAtlas = { atlas: Atlas; masks: Record<Tone, string> };
+/** An atlas and one mask per tone, as data URLs. */
+export type LoadedAtlas = { atlas: Atlas; masks: Record<string, string> };
 
 const cache = new Map<string, Promise<LoadedAtlas>>();
 
 /**
- * L'atlas et ses trois masques, chargés une fois par page et par URL : un
+ * Un atlas et ses masques, chargés une fois par page et par URL : un
  * remontage ne refait pas les requêtes. `assets` is a base URL without trailing
- * slash; fetches `${assets}/atlas.json` and `${assets}/atlas-${tone}.svg`.
+ * slash; fetches `${assets}/${name}.json`, then `${assets}/${name}-${tone}.svg`
+ * for each of its tones.
  */
-export function loadAtlas(assets: string): Promise<LoadedAtlas> {
-  const cached = cache.get(assets);
+export function loadAtlas(
+  assets: string,
+  name = 'atlas'
+): Promise<LoadedAtlas> {
+  const key = `${assets}/${name}`;
+  const cached = cache.get(key);
   if (cached) return cached;
-  const base = assets;
   const okText = (r: Response) => {
     if (!r.ok) throw new Error(`${r.url}: ${r.status}`);
     return r.text();
   };
-  const mask = (t: Tone) =>
-    fetch(`${base}/atlas-${t}.svg`)
+  const mask = (t: string) =>
+    fetch(`${key}-${t}.svg`)
       .then(okText)
       .then(
         (text) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`
       );
-  const pending = Promise.all([
-    fetch(`${base}/atlas.json`)
-      .then(okText)
-      // The atlas comes over the network: checked, not trusted.
-      .then((text) => atlasSchema.parse(JSON.parse(text))),
-    mask('dark'),
-    mask('body'),
-    mask('light'),
-  ]).then(([atlas, dark, body, light]) => ({
-    atlas,
-    masks: { dark, body, light },
-  }));
+  const pending = fetch(`${key}.json`)
+    .then(okText)
+    // The atlas comes over the network: checked, not trusted. Its tones name
+    // the mask files, so the masks wait for it.
+    .then((text) => atlasSchema.parse(JSON.parse(text)))
+    .then((atlas) =>
+      Promise.all(atlas.tones.map(mask)).then((urls) => ({
+        atlas,
+        masks: Object.fromEntries(
+          atlas.tones.map((t, i) => [t, urls[i] ?? ''])
+        ),
+      }))
+    );
   pending.catch(() => {
-    cache.delete(assets);
+    cache.delete(key);
   });
-  cache.set(assets, pending);
+  cache.set(key, pending);
   return pending;
 }
 
-type Sprite = {
-  cat: Cat;
-  el: HTMLDivElement;
-  layers: HTMLDivElement[];
-  tag: HTMLSpanElement;
-  /** Ce qui a été écrit en dernier : le DOM n'est touché que si l'un change. */
-  last: { frame: number; action: string; dir: number; px: number };
+/** What a sprite draws: a cat, a rabbit or a rabbit's carrot. */
+type Figure = {
+  action: string;
+  frame: number;
+  x: number;
+  dir: 1 | -1;
+  /** Sprite px above the floor (a falling carrot). */
+  lift?: number;
+  /** False while the carrot is in the paws, drawn by the rabbit's frames. */
+  shown?: boolean;
 };
 
-function draw(s: Sprite, atlas: Atlas) {
-  const { cat, el, tag, layers, last } = s;
-  const action = atlas.actions[cat.action];
-  // The engine only plays atlas actions; a miss stops the loop, not the page.
-  if (!action) throw new Error(`${cat.name}: no action ${cat.action}`);
-  const px = Math.round(cat.x * SCALE);
-  const frameChanged = cat.frame !== last.frame || cat.action !== last.action;
+type Sprite = {
+  fig: Figure;
+  atlas: Atlas;
+  el: HTMLDivElement;
+  layers: HTMLDivElement[];
+  tag: HTMLSpanElement | null;
+  /** Ce qui a été écrit en dernier : le DOM n'est touché que si l'un change. */
+  last: {
+    frame: number;
+    action: string;
+    dir: number;
+    px: number;
+    py: number;
+    shown: boolean;
+  };
+};
+
+function draw(s: Sprite) {
+  const { fig, atlas, el, tag, layers, last } = s;
+  const shown = fig.shown ?? true;
+  if (shown !== last.shown) {
+    el.style.display = shown ? '' : 'none';
+    last.shown = shown;
+  }
+  if (!shown) return;
+  const action = atlas.actions[fig.action];
+  // The engines only play atlas actions; a miss stops the loop, not the page.
+  if (!action) throw new Error(`no action ${fig.action}`);
+  const px = Math.round(fig.x * SCALE);
+  const py = Math.round((fig.lift ?? 0) * SCALE);
+  const frameChanged = fig.frame !== last.frame || fig.action !== last.action;
+  const dirChanged = fig.dir !== last.dir;
   if (frameChanged) {
-    const x = -(cat.frame * atlas.pitch_x + atlas.gutter) * SCALE;
+    const x = -(fig.frame * atlas.pitch_x + atlas.gutter) * SCALE;
     const y = -(action.row * atlas.pitch_y + atlas.gutter) * SCALE;
     const pos = `${x}px ${y}px`;
     layers.forEach((l) => {
       l.style.setProperty('mask-position', pos);
       l.style.setProperty('-webkit-mask-position', pos);
     });
-    last.frame = cat.frame;
-    last.action = cat.action;
+    last.frame = fig.frame;
+    last.action = fig.action;
   }
-  if (px !== last.px || cat.dir !== last.dir) {
+  if (px !== last.px || py !== last.py || dirChanged) {
     // Arrondi à l'écriture seulement : un translate fractionnaire lisse le pixel art.
-    el.style.transform = `translateX(${px}px) scaleX(${cat.dir})`;
+    el.style.transform = py
+      ? `translate(${px}px, ${-py}px) scaleX(${fig.dir})`
+      : `translateX(${px}px) scaleX(${fig.dir})`;
     last.px = px;
+    last.py = py;
   }
-  if (frameChanged || cat.dir !== last.dir) {
+  if (tag && (frameChanged || dirChanged)) {
     // Le nom suit la tête de l'image affichée (mesurée par le générateur), et
-    // hérite du miroir du chat : le re-mirrorer le garde à l'endroit.
-    const [hx, hy] = action.head?.[cat.frame] ?? [atlas.cols / 2, 0];
+    // hérite du miroir de l'animal : le re-mirrorer le garde à l'endroit.
+    const [hx, hy] = action.head?.[fig.frame] ?? [atlas.cols / 2, 0];
     tag.style.left = `${hx * SCALE}px`;
     tag.style.top = `${hy * SCALE - TAG_GAP}px`;
-    tag.style.transform = `translate(-50%, -100%) scaleX(${cat.dir})`;
-    last.dir = cat.dir;
+    tag.style.transform = `translate(-50%, -100%) scaleX(${fig.dir})`;
   }
+  last.dir = fig.dir;
 }
 
-function paint(s: Sprite, atlas: Atlas) {
-  const tones = coatTones(s.cat.color, atlas);
+function paint(s: Sprite, color: string) {
+  const coat: Record<string, string> = coatTones(color, s.atlas);
+  const paints = s.atlas.paints ?? {};
   s.layers.forEach((l, i) => {
-    const t = TONES[i];
+    const t = s.atlas.tones[i];
     // Les robes sont des données du sprite, pas de la charte : seules couleurs hors jetons du composant.
-    if (t) l.style.backgroundColor = tones[t];
+    const c = t === undefined ? undefined : (coat[t] ?? paints[t]);
+    if (c) l.style.backgroundColor = c;
   });
 }
 
-function mount(cat: Cat, loaded: LoadedAtlas, parent: HTMLElement): Sprite {
+function mount(
+  fig: Figure,
+  loaded: LoadedAtlas,
+  parent: HTMLElement,
+  color: string,
+  name: string | null
+): Sprite {
   const { atlas, masks } = loaded;
   const el = document.createElement('div');
   el.style.position = 'absolute';
@@ -133,7 +183,7 @@ function mount(cat: Cat, loaded: LoadedAtlas, parent: HTMLElement): Sprite {
   el.style.height = `${atlas.rows * SCALE}px`;
   el.style.transformOrigin = '50% 100%';
   const size = `${atlas.width * SCALE}px ${atlas.height * SCALE}px`;
-  const layers = TONES.map((t) => {
+  const layers = atlas.tones.map((t) => {
     const l = document.createElement('div');
     l.style.position = 'absolute';
     l.style.inset = '0';
@@ -148,73 +198,77 @@ function mount(cat: Cat, loaded: LoadedAtlas, parent: HTMLElement): Sprite {
     el.appendChild(l);
     return l;
   });
-  const tag = document.createElement('span');
-  tag.style.position = 'absolute';
-  tag.style.userSelect = 'none';
-  tag.style.whiteSpace = 'nowrap';
-  tag.style.fontSize = '11px';
-  tag.style.lineHeight = '1';
-  // #707070 : le `--muted-foreground` clair du back office ; l'hôte le surcharge.
-  tag.style.color = 'var(--cats-tag-color, #707070)';
-  tag.textContent = cat.name;
-  el.appendChild(tag);
+  let tag: HTMLSpanElement | null = null;
+  if (name !== null) {
+    tag = document.createElement('span');
+    tag.style.position = 'absolute';
+    tag.style.userSelect = 'none';
+    tag.style.whiteSpace = 'nowrap';
+    tag.style.fontSize = '11px';
+    tag.style.lineHeight = '1';
+    // #707070 : le `--muted-foreground` clair du back office ; l'hôte le surcharge.
+    tag.style.color = 'var(--cats-tag-color, #707070)';
+    tag.textContent = name;
+    el.appendChild(tag);
+  }
   parent.appendChild(el);
   const sprite: Sprite = {
-    cat,
+    fig,
+    atlas,
     el,
     layers,
     tag,
-    last: { frame: -1, action: '', dir: 1, px: Number.NaN },
+    last: {
+      frame: -1,
+      action: '',
+      dir: 1,
+      px: Number.NaN,
+      py: Number.NaN,
+      shown: true,
+    },
   };
-  paint(sprite, atlas);
-  draw(sprite, atlas);
+  paint(sprite, color);
+  draw(sprite);
   return sprite;
 }
 
-function makeCats(
-  engine: Engine,
-  atlas: Atlas,
-  width: number,
-  still: boolean,
-  roster: readonly CatSpec[]
-): Cat[] {
-  return roster.map((spec, i) =>
-    engine.createCat({
-      color: spec.color,
-      name: spec.name,
-      knobs: knobsAt(roster, i),
-      x: (i + 0.5) * (width / roster.length) - atlas.cols / 2,
-      dir: 1,
-      seed: i * 13 + 3,
-      brain: !still,
-      ...(still ? { action: 'stand-idle' } : {}),
-    })
-  );
-}
+/** One animal of the strip and the sprites that draw it. */
+type Member =
+  | { kind: 'cat'; cat: Cat; sprite: Sprite }
+  | { kind: 'rabbit'; rabbit: Rabbit; sprite: Sprite; carrot: Sprite };
 
 type Running = {
   teardown: () => void;
-  apply: (roster: readonly CatSpec[]) => void;
+  apply: (roster: readonly CatSpec[], rabbits: LoadedAtlas | null) => void;
 };
 
 /**
- * Lance les chats de `initial` dans `strip` ; renvoie de quoi changer la
- * troupe sur place et de quoi tout arrêter et tout retirer.
+ * Lance les animaux de `initial` dans `strip` ; renvoie de quoi changer la
+ * troupe sur place et de quoi tout arrêter et tout retirer. Sans l'atlas des
+ * lapins (`rabbitsLoaded` nul), les lapins de la troupe sont laissés de côté.
  */
 function run(
   strip: HTMLElement,
   loaded: LoadedAtlas,
+  rabbitsLoaded: LoadedAtlas | null,
   initial: readonly CatSpec[]
 ): Running {
   const { atlas } = loaded;
-  const engine = createEngine(atlas);
+  const engine: Engine = createEngine(atlas);
+  let rabbitKit: { loaded: LoadedAtlas; engine: RabbitEngine } | null =
+    rabbitsLoaded && {
+      loaded: rabbitsLoaded,
+      engine: createRabbitEngine(rabbitsLoaded.atlas),
+    };
   const world: World = {
     width: strip.clientWidth / SCALE,
     cursor: null,
     cats: [],
     events: [],
+    rabbits: [],
   };
-  let sprites: Sprite[] = [];
+  let members: Member[] = [];
+  let rabbits: Rabbit[] = [];
   let raf = 0;
   let stripTop = strip.getBoundingClientRect().top;
   let lastMove = performance.now();
@@ -224,10 +278,56 @@ function run(
   const media = window.matchMedia(REDUCED);
   let roster = initial;
 
+  const spritesOf = (m: Member) =>
+    m.kind === 'cat' ? [m.sprite] : [m.sprite, m.carrot];
+
   const populate = (still: boolean) => {
-    for (const s of sprites) s.el.remove();
-    world.cats = makeCats(engine, atlas, world.width, still, roster);
-    sprites = world.cats.map((c) => mount(c, loaded, strip));
+    for (const m of members) for (const s of spritesOf(m)) s.el.remove();
+    members = [];
+    roster.forEach((spec, i) => {
+      const x = (i + 0.5) * (world.width / roster.length) - atlas.cols / 2;
+      const seed = i * 13 + 3;
+      if (spec.animal === 'rabbit') {
+        if (!rabbitKit) return;
+        const kit = rabbitKit;
+        // Facing the wider side: its first chase has room.
+        const rabbit = kit.engine.createRabbit({
+          name: spec.name,
+          color: spec.color,
+          x,
+          dir: x + atlas.cols / 2 < world.width / 2 ? 1 : -1,
+          seed,
+          brain: !still,
+        });
+        const sprite = mount(rabbit, kit.loaded, strip, spec.color, spec.name);
+        sprite.el.setAttribute('data-cats-animal', 'rabbit');
+        const carrot = mount(
+          rabbit.carrot,
+          kit.loaded,
+          strip,
+          spec.color,
+          null
+        );
+        carrot.el.setAttribute('data-cats-carrot', '');
+        members.push({ kind: 'rabbit', rabbit, sprite, carrot });
+        return;
+      }
+      const cat = engine.createCat({
+        color: spec.color,
+        name: spec.name,
+        knobs: knobsAt(roster, i),
+        x,
+        dir: 1,
+        seed,
+        brain: !still,
+        ...(still ? { action: 'stand-idle' } : {}),
+      });
+      const sprite = mount(cat, loaded, strip, spec.color, spec.name);
+      sprite.el.setAttribute('data-cats-animal', 'cat');
+      members.push({ kind: 'cat', cat, sprite });
+    });
+    world.cats = members.flatMap((m) => (m.kind === 'cat' ? [m.cat] : []));
+    rabbits = members.flatMap((m) => (m.kind === 'rabbit' ? [m.rabbit] : []));
   };
 
   const frame = (now: number) => {
@@ -243,9 +343,11 @@ function run(
           scrolled *= 0.5 ** (dt / 150);
           if (scrolled < 1) scrolled = 0;
         }
+        world.rabbits = rabbits.map((r) => r.x + atlas.cols / 2);
         for (const c of world.cats) engine.advance(c, world, now);
         engine.separate(world.cats, world);
-        for (const s of sprites) draw(s, atlas);
+        for (const r of rabbits) rabbitKit?.engine.advance(r, world, now);
+        for (const m of members) for (const s of spritesOf(m)) draw(s);
         world.events.length = 0;
       }
       raf = window.requestAnimationFrame(frame);
@@ -305,6 +407,7 @@ function run(
   const observer = new ResizeObserver(() => {
     world.width = strip.clientWidth / SCALE;
     for (const c of world.cats) engine.resized(c, world);
+    for (const r of rabbits) rabbitKit?.engine.resized(r, world);
   });
   // Le bandeau est fixé en bas à hauteur constante : son propre cadre ne
   // bouge pas quand la fenêtre change de hauteur, seul `window` le voit.
@@ -323,22 +426,39 @@ function run(
   media.addEventListener('change', onMedia);
   start();
 
-  // Même nombre : chaque chat garde sa place et son état, seuls nom, robe et
-  // caractère changent. Sinon la troupe est refaite, comme au changement de mouvement réduit.
-  const apply = (next: readonly CatSpec[]) => {
+  // Même nombre, mêmes animaux aux mêmes places : chacun garde sa place et son
+  // état, seuls nom, robe et caractère changent. Sinon la troupe est refaite,
+  // comme au changement de mouvement réduit.
+  const apply = (next: readonly CatSpec[], nextRabbits: LoadedAtlas | null) => {
     roster = next;
-    if (next.length !== sprites.length) {
+    const arrived = !rabbitKit && nextRabbits !== null;
+    if (!rabbitKit && nextRabbits)
+      rabbitKit = {
+        loaded: nextRabbits,
+        engine: createRabbitEngine(nextRabbits.atlas),
+      };
+    const same =
+      !arrived &&
+      next.length === members.length &&
+      members.every((m, i) => m.kind === (next[i]?.animal ?? 'cat'));
+    if (!same) {
       populate(media.matches);
       return;
     }
-    sprites.forEach((s, i) => {
+    members.forEach((m, i) => {
       const spec = next[i];
       if (!spec) return;
-      s.cat.name = spec.name;
-      s.cat.color = spec.color;
-      s.cat.knobs = { ...knobsAt(next, i) };
-      s.tag.textContent = spec.name;
-      paint(s, atlas);
+      if (m.kind === 'cat') {
+        m.cat.name = spec.name;
+        m.cat.color = spec.color;
+        m.cat.knobs = { ...knobsAt(next, i) };
+      } else {
+        m.rabbit.name = spec.name;
+        m.rabbit.color = spec.color;
+        paint(m.carrot, spec.color);
+      }
+      if (m.sprite.tag) m.sprite.tag.textContent = spec.name;
+      paint(m.sprite, spec.color);
     });
   };
 
@@ -353,7 +473,7 @@ function run(
       onPointerLeave
     );
     document.removeEventListener('pointermove', onPointerMove);
-    for (const s of sprites) s.el.remove();
+    for (const m of members) for (const s of spritesOf(m)) s.el.remove();
     lastScroll = new WeakMap();
   };
   return { teardown, apply };
@@ -412,9 +532,27 @@ export function mountCatStrip({
   let alive = true;
   let roster = parseRoster(cats ?? DEFAULT_CATS);
   let running: Running | null = null;
-  loadAtlas(assets).then(
-    (l) => {
-      if (alive) running = run(strip, l, roster);
+  // The rabbits' atlas is fetched only for a roster with a rabbit. Without it
+  // the cats still run: a missing rabbit is a smaller loss than a blank strip.
+  let rabbits: LoadedAtlas | null = null;
+  let rabbitsFailed = false;
+  const settledFor = (r: readonly CatSpec[]) =>
+    rabbits !== null || rabbitsFailed || !r.some((c) => c.animal === 'rabbit');
+  const loadRabbits = (r: readonly CatSpec[]): Promise<void> =>
+    settledFor(r)
+      ? Promise.resolve()
+      : loadAtlas(assets, RABBIT_ATLAS).then(
+          (l) => {
+            rabbits = l;
+          },
+          (error: unknown) => {
+            rabbitsFailed = true;
+            console.error('cats: rabbit atlas unavailable', error);
+          }
+        );
+  Promise.all([loadAtlas(assets), loadRabbits(roster)]).then(
+    ([l]) => {
+      if (alive) running = run(strip, l, rabbits, roster);
     },
     (error: unknown) => {
       // Le bandeau disparaît sans bruit pour l'utilisateur ; la cause reste lisible.
@@ -438,7 +576,14 @@ export function mountCatStrip({
         return;
       }
       roster = r.data;
-      running?.apply(roster);
+      if (settledFor(roster)) {
+        running?.apply(roster, rabbits);
+        return;
+      }
+      const wanted = roster;
+      loadRabbits(wanted).then(() => {
+        if (alive && roster === wanted) running?.apply(wanted, rabbits);
+      });
     },
   };
 }
