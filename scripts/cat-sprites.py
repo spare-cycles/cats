@@ -340,7 +340,7 @@ def chroma(rgb: np.ndarray) -> np.ndarray:
 
 def hued(rgb: np.ndarray) -> list[np.ndarray]:
     """One mask per fixed tone: the pixels saturated enough in its hue range.
-    None for an animal without a prop, whose every pixel is a coat grey."""
+    Empty for an animal without a prop, whose every pixel is a coat grey."""
     if not SP.hues:
         return []
     hsv = hsv_of(rgb)
