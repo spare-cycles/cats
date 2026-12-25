@@ -787,6 +787,9 @@ def stance_speed(masks: list[np.ndarray], lo: int, hi: int, max_lag: int = 8) ->
     return float(np.median(drift)) if len(drift) >= 3 else 0.0
 
 
+PLANTED = 0.9  # share of floor cells two frames have in common when no paw has moved between them
+
+
 def row_steps(grids: list[np.ndarray], loop_step: float, intro: bool) -> list[float]:
     """Sprite px the page moves the cat after each frame of a run-up or a
     braking row, read off the frames themselves so a planted paw stays put:
@@ -797,11 +800,14 @@ def row_steps(grids: list[np.ndarray], loop_step: float, intro: bool) -> list[fl
     the loop: from the first flight or full-stride pair on in a run-up, up to
     the last one in a braking."""
 
+    def floor_cells(g: np.ndarray) -> np.ndarray:
+        return (g >= 0)[-2:].any(0)
+
     def contacts(g: np.ndarray) -> list[float] | None:
-        on = g >= 0
-        if not on[-2:].any():
+        on = floor_cells(g)
+        if not on.any():
             return None  # airborne: nothing on the floor rows
-        lab, n = ndimage.label(on[-2:].any(0))
+        lab, n = ndimage.label(on)
         return [float(np.nonzero(lab == j + 1)[0].mean()) for j in range(n)]
 
     def travelled(a: np.ndarray, b: np.ndarray) -> float | None:
@@ -820,7 +826,14 @@ def row_steps(grids: list[np.ndarray], loop_step: float, intro: bool) -> list[fl
                 continue  # q is nearer another paw
             if 0 <= p - q <= 1.5 * loop_step:
                 ds.append(p - q)
-        return float(np.median(ds)) if ds else None
+        if ds:
+            return float(np.median(ds))
+        # A patch that shrinks or splits as a crouch shifts its weight moves its
+        # centre forward, which no planted paw does. That is not a stride while
+        # the paws keep to the same floor.
+        fa, fb = floor_cells(a), floor_cells(b)
+        kept = (fa & fb).sum() / min(fa.sum(), fb.sum())
+        return 0.0 if kept >= PLANTED else None
 
     d = [travelled(a, b) for a, b in zip(grids, grids[1:])] + [0.0]
     stride = [v is None or v >= 0.8 * loop_step for v in d[:-1]] + [False]
