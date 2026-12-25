@@ -1,3 +1,9 @@
+## [3.1.1](https://github.com/spare-cycles/cats/compare/v3.1.0...v3.1.1) (2026-12-25)
+
+### Bug Fixes
+
+* keep the rabbit still until it leaves the floor ([cfa3454](https://github.com/spare-cycles/cats/commit/cfa3454905c6ea37a7eb195a5ceadad9b6bb7f82))
+
 ## [3.1.0](https://github.com/spare-cycles/cats/compare/v3.0.0...v3.1.0) (2026-12-25)
 
 ### Features
