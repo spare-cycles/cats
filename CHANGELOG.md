@@ -1,3 +1,9 @@
+## [3.1.0](https://github.com/spare-cycles/cats/compare/v3.0.0...v3.1.0) (2026-12-25)
+
+### Features
+
+* add a rabbit that drops its carrot, chases it and eats it ([d8514f5](https://github.com/spare-cycles/cats/commit/d8514f52ac44da4aeb968067db7e2ae4d01f6660))
+
 ## [3.0.0](https://github.com/spare-cycles/cats/compare/v2.0.0...v3.0.0) (2026-12-02)
 
 ### ⚠ BREAKING CHANGES

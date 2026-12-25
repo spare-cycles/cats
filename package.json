@@ -1,6 +1,6 @@
 {
   "name": "@spare-cycles/cats",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Pixel-art cats with utility-AI personalities that walk along the bottom of a page.",
   "license": "MIT",
   "type": "module",
