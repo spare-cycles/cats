@@ -231,28 +231,31 @@ export function createRabbitEngine(atlas: Atlas): RabbitEngine {
     };
   }
 
-  // Hop loops that end on the floor going `dir`, best first: those whose
-  // carrot and hops pass no cat, then those that at least end away from the
-  // cats, so the rabbit neither hops through one nor sits inside one.
-  function chases(r: Rabbit, world: World, dir: number): number[] {
-    const fits = [];
-    for (let n = 0; n <= MAX_LOOPS; n++) {
-      const end = r.x + dir * reach(n);
-      if (end >= 0 && end <= world.width - CELL) fits.push(n);
-    }
-    const room = CELL * 0.6;
+  // Hop loops that end on the floor going `dir`, best first, and how good
+  // the best are: 2 when the carrot and the hops pass no cat, 1 when they at
+  // least end away from the cats, so the rabbit neither hops through one nor
+  // sits inside one; 0 with no room at all.
+  function chases(
+    r: Rabbit,
+    world: World,
+    dir: number
+  ): { loops: number[]; clear: number } {
     const end = (n: number) => r.x + dir * reach(n);
+    const fits = [];
+    for (let n = 0; n <= MAX_LOOPS; n++)
+      if (end(n) >= 0 && end(n) <= world.width - CELL) fits.push(n);
+    const room = CELL * 0.6;
     const passes = (n: number) => {
       const lo = Math.min(r.x, end(n)) - room;
       const hi = Math.max(r.x, end(n)) + room;
       return world.cats.some((c) => c.x > lo && c.x < hi);
     };
     const clear = fits.filter((n) => !passes(n));
-    if (clear.length) return clear;
+    if (clear.length) return { loops: clear, clear: 2 };
     const apart = fits.filter((n) =>
       world.cats.every((c) => Math.abs(c.x - end(n)) >= room)
     );
-    return apart.length ? apart : fits;
+    return { loops: apart.length ? apart : fits, clear: fits.length ? 1 : 0 };
   }
 
   // The carrot's whole path from the release, planned at once: a fall that
@@ -410,11 +413,12 @@ export function createRabbitEngine(atlas: Atlas): RabbitEngine {
           begin(r, 'eat');
           return;
         }
-        // No room for a chase ahead: it eats this carrot where it sits and
-        // turns round before the next.
-        const ns = chases(r, world, r.dir);
-        const n = ns[Math.floor(r.rng() * ns.length)];
-        if (n === undefined) {
+        // No room for a chase ahead, or a better one behind: it eats this
+        // carrot where it sits and turns round before the next.
+        const ahead = chases(r, world, r.dir);
+        const behind = chases(r, world, -r.dir);
+        const n = ahead.loops[Math.floor(r.rng() * ahead.loops.length)];
+        if (n === undefined || behind.clear > ahead.clear) {
           begin(r, 'eat');
           return;
         }
@@ -438,10 +442,10 @@ export function createRabbitEngine(atlas: Atlas): RabbitEngine {
         sitUp(r, SAVOUR_S, 'eat');
         return;
       case 'eat': {
-        const ahead = chases(r, world, r.dir).length > 0;
-        const behind = chases(r, world, -r.dir).length > 0;
-        const wander = ahead && behind && r.rng() < WANDER;
-        begin(r, behind && (!ahead || wander) ? 'turn' : 'find');
+        const ahead = chases(r, world, r.dir).clear;
+        const behind = chases(r, world, -r.dir).clear;
+        const wander = behind > 0 && behind === ahead && r.rng() < WANDER;
+        begin(r, behind > ahead || wander ? 'turn' : 'find');
         return;
       }
       case 'turn':

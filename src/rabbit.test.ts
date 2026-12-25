@@ -65,6 +65,20 @@ function watch(
   return ticks;
 }
 
+/** How close a cat may sit to where a chase starts or ends, sprite px. */
+const room = CELL * 0.6;
+
+/** Butter, one of the default cats, sitting still at `x`. */
+function sittingButter(x: number): Cat {
+  const butter = DEFAULT_CATS.find((c) => c.name === 'Butter');
+  if (!butter) throw new Error('no Butter in the default cats');
+  return createEngine(atlasSchema.parse(catJson)).createCat({
+    ...butter,
+    x,
+    brain: false,
+  });
+}
+
 const sequence = (ticks: Tick[]) =>
   ticks
     .map((t) => t.action)
@@ -132,24 +146,28 @@ describe('Le lapin à la carotte', () => {
   // to pick it up".
   it('ne bondit pas par-dessus un chat quand une course plus courte s’arrête avant lui', () => {
     const x = 100;
-    const room = CELL * 0.6;
     // A cat just past where the shortest chase ends: only that chase stops
     // before it, and the longest ends clear on its far side, where a rabbit
     // that kept clear of cats only where it stops would hop.
     const shortest = travel('hop-intro') + travel('hop-outro');
     const catX = x + shortest + room + 1;
-    const butter = DEFAULT_CATS.find((c) => c.name === 'Butter');
-    if (!butter) throw new Error('no Butter in the default cats');
-    const cat = createEngine(atlasSchema.parse(catJson)).createCat({
-      ...butter,
-      x: catX,
-      brain: false,
-    });
+    const cat = sittingButter(catX);
     for (let seed = 1; seed <= 12; seed++) {
       const ticks = watch(700, 30, { seed, x, cats: [cat] });
       const grab = ticks.find((t) => t.action === 'pick-up');
       if (!grab) throw new Error(`seed ${seed}: no chase in 30 s`);
       expect(grab.x).toBeLessThanOrEqual(catX - room);
+    }
+  });
+
+  it('tourne le dos à un chat assis juste devant lui et court après sa carotte de l’autre côté', () => {
+    const x = 300;
+    const cat = sittingButter(x + room + 5);
+    for (let seed = 1; seed <= 12; seed++) {
+      const ticks = watch(700, 60, { seed, x, cats: [cat] });
+      const grab = ticks.find((t) => t.action === 'pick-up');
+      if (!grab) throw new Error(`seed ${seed}: no chase in 60 s`);
+      expect(grab.x).toBeLessThan(x);
     }
   });
 

@@ -54,7 +54,7 @@ The strip is mounted where the component sits (`display: contents` host), so `zI
 />;
 ```
 
-A chase needs room: the shortest is about 50 sprite pixels (100 CSS pixels) of hopping, the longest about 125 (250 CSS pixels). A rabbit picks a chase that passes no cat when it has one. A rabbit with no room ahead eats its carrot where it sits, then turns round; one with no room either way never drops its carrot, eating it where it sits and digging up the next.
+A chase needs room: the shortest is about 50 sprite pixels (100 CSS pixels) of hopping, the longest about 125 (250 CSS pixels). A rabbit keeps from hopping past a cat: it picks a chase that passes none, and when only the way behind is clear it eats its carrot where it sits and turns round. A rabbit with no room ahead eats its carrot where it sits, then turns round; one with no room either way never drops its carrot, eating it where it sits and digging up the next.
 
 DOM:
 
