@@ -2,6 +2,8 @@
 
 Pixel-art cats (by default Biscuit, Pepper, Shadow and Butter; the host picks how many, their names and colours) that live along the bottom of a page. Each runs a utility-AI brain with its own personality, paced by a two-hour cat day (active at dawn and dusk, sleepy at night). The sprites come from a 52×34 atlas painted per coat from three SVG masks (`dark`, `body`, `light`).
 
+A roster may also hold rabbits. A rabbit sits up holding a carrot; now and then the carrot slips from its paws, tumbles and slides away, and the rabbit hops after it, picks it up, eats it, digs up a new one and starts again. Its sprites come from a second atlas, `rabbit.json`, with two more masks for the carrot (`carrot`, `leaf`), painted the same on every coat.
+
 Three entry points:
 
 | Import                     | What                                                             |
@@ -22,7 +24,7 @@ npm install @spare-cycles/cats
 
 ## Serve the assets
 
-Copy `node_modules/@spare-cycles/cats/assets/*` to a static directory and pass its URL as `assets`, without a trailing slash. The renderer fetches `${assets}/atlas.json` and `${assets}/atlas-{dark,body,light}.svg`, once per page and per URL. `atlas.json` is validated with `atlasSchema` (Zod) on load; a malformed atlas is reported like an unreachable one.
+Copy `node_modules/@spare-cycles/cats/assets/*` to a static directory and pass its URL as `assets`, without a trailing slash. The renderer fetches `${assets}/atlas.json` and `${assets}/atlas-{dark,body,light}.svg`, once per page and per URL. `atlas.json` is validated with `atlasSchema` (Zod) on load; a malformed atlas is reported like an unreachable one. A roster with a rabbit also fetches `${assets}/rabbit.json` and `${assets}/rabbit-{dark,body,light,carrot,leaf}.svg`; a roster without one never asks for them.
 
 ## Usage
 
@@ -40,7 +42,19 @@ import CatStrip from '@spare-cycles/cats/react';
 
 The strip is mounted where the component sits (`display: contents` host), so `zIndex` competes in the caller's stacking context. Without `zIndex` no `z-index` is set. A changed `cats` updates the cats in place; a new array with the same content does nothing, so hosts may rebuild it every render.
 
-`cats` is the roster, left to right (`DEFAULT_CATS` when omitted, at most `MAX_CATS` = 12, an empty array means no cats). Each cat is `{ name, color, knobs? }`: `name` up to 24 characters (empty: no tag), `color` a `#rrggbb` body colour. A colour equal to an atlas coat's `body` keeps that coat's painted shading; any other is shaded from it. `knobs` (personality) defaults to the default cat at the same position, cycling through the four. Unknown keys (a host's `id`) are ignored.
+`cats` is the roster, left to right (`DEFAULT_CATS` when omitted, at most `MAX_CATS` = 12, an empty array means no cats). Each cat is `{ name, color, knobs?, animal? }`: `name` up to 24 characters (empty: no tag), `color` a `#rrggbb` body colour. A colour equal to an atlas coat's `body` keeps that coat's painted shading; any other is shaded from it. `knobs` (personality) defaults to the default cat at the same position, cycling through the four. `animal` is `'cat'` (the default) or `'rabbit'`; a rabbit ignores `knobs`, and its coats are `wild brown` (`#9C7A5B`), `grey` (`#8D8E94`) and `white` (`#EFECE6`). Unknown keys (a host's `id`) are ignored.
+
+```tsx
+<CatStrip
+  assets="/cats"
+  cats={[
+    { name: 'Tom', color: '#3366cc' },
+    { name: 'Hop', color: '#9C7A5B', animal: 'rabbit' },
+  ]}
+/>;
+```
+
+A chase needs room: the shortest is about 190 sprite pixels (375 CSS pixels) of hopping. A rabbit with no room ahead eats its carrot where it sits, then turns round; one with no room either way never drops its carrot, eating it where it sits and digging up the next.
 
 DOM:
 
@@ -79,9 +93,9 @@ Styling hook: `--cats-tag-color` sets the name tags' colour (default `#707070`).
 What a host can rely on:
 
 - `pointer-events: none` and `aria-hidden="true"`: the strip never takes a click and is invisible to screen readers.
-- `prefers-reduced-motion: reduce` → standing cats, no animation loop; the setting is followed live.
+- `prefers-reduced-motion: reduce` → standing cats and rabbits sitting still with their carrot, no animation loop; the setting is followed live.
 - A hidden tab does no work and resumes without the cats teleporting.
-- An error (atlas fault) stops the loop with `console.error('cats: stopped', …)`, never the page. An unreachable or invalid atlas logs `cats: atlas unavailable` and removes the strip.
+- An error (atlas fault) stops the loop with `console.error('cats: stopped', …)`, never the page. An unreachable or invalid atlas logs `cats: atlas unavailable` and removes the strip. An unreachable or invalid rabbit atlas logs `cats: rabbit atlas unavailable`; the cats run and the rabbits are left out.
 - An invalid roster logs `cats: invalid roster`: at mount the strip stays empty, on `setCats` the current cats stay.
 
 ## TypeScript and Jest on older toolchains
@@ -99,7 +113,7 @@ Consumers on TypeScript `moduleResolution: "node"` find the subpath types throug
 
 ## Demo
 
-`npm run demo` serves the React binding on <http://localhost:5173/> with the default cats. Move the pointer fast along the bottom, leave it still near a cat, or scroll.
+`npm run demo` serves the React binding on <http://localhost:5173/> with the default cats and a rabbit. Move the pointer fast along the bottom, leave it still near a cat, or scroll.
 
 ## Regenerating the atlas
 
@@ -115,7 +129,20 @@ Consumers on TypeScript `moduleResolution: "node"` find the subpath types throug
 
 Ship with `cp .work/atlas.json .work/atlas-{dark,body,light}.svg assets/`.
 
-An atlas coat only supplies hand-painted tones for its body colour: one entry in `COATS` (generator) or `coats` (`assets/atlas.json`).
+The rabbit is the same pipeline with `--animal rabbit` before the command, in `.work/rabbit`. Its carrot is a second still, which the generator lays on the floor and turns for the rows the page draws while the carrot is out of the paws:
+
+| Command                                                              | Does                     | Rough cost  |
+| -------------------------------------------------------------------- | ------------------------ | ----------- |
+| `uv run --script scripts/cat-sprites.py --animal rabbit stand --n 3` | candidate sitting stills | ~$0.07 each |
+| `… --animal rabbit stand --use N`                                    | keeps candidate N        | free        |
+| `… --animal rabbit stand --prop --n 2`                               | candidate carrot stills  | ~$0.07 each |
+| `… --animal rabbit stand --prop --use N`                             | keeps carrot N           | free        |
+| `… --animal rabbit clips --budget 15`                                | the seven action clips   | ~$3–4       |
+| `… --animal rabbit build`, `… review`                                | as for the cats          | as above    |
+
+Ship with `cp .work/rabbit/rabbit.json .work/rabbit/rabbit-{dark,body,light,carrot,leaf}.svg assets/`.
+
+An atlas coat only supplies hand-painted tones for its body colour: one entry in the species' `coats` (generator) or `coats` (`assets/atlas.json`, `assets/rabbit.json`).
 
 ## Scripts
 
