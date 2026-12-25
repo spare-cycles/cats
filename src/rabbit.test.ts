@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import catJson from '../assets/atlas.json';
@@ -22,6 +23,25 @@ const grab = need(atlas.actions['pick-up']?.grab, 'pick-up grab');
 const tumble = need(atlas.actions['carrot-tumble'], 'carrot-tumble');
 const travel = (n: string) =>
   need(atlas.actions[n]?.steps, `${n} steps`).reduce((s, v) => s + v, 0);
+
+/** Every run of pixels the rabbit's masks draw, in atlas px. */
+const runs = atlas.tones.flatMap((tone) =>
+  [
+    ...readFileSync(`assets/rabbit-${tone}.svg`, 'utf8').matchAll(
+      /M(\d+) (\d+)h/g
+    ),
+  ].map(([, x, y]) => ({ x: Number(x), y: Number(y) }))
+);
+
+/** Whether an image has a paw on the floor, the bottom two lines of its cell. */
+const grounded = (action: string, frame: number) => {
+  const left = frame * atlas.pitch_x + atlas.gutter;
+  const { row } = need(atlas.actions[action], action);
+  const floor = row * atlas.pitch_y + atlas.gutter + ROWS;
+  return runs.some(
+    ({ x, y }) => x >= left && x < left + CELL && y >= floor - 2 && y < floor
+  );
+};
 
 type Tick = {
   action: string;
@@ -112,6 +132,24 @@ describe('Le lapin à la carotte', () => {
       expect(Math.round(t.carrot.x * SCALE)).toBe(Math.round(t.x * SCALE));
     });
     expect(chases).toBeGreaterThanOrEqual(4);
+  });
+
+  // The model review of the hop: "the rabbit's paws and belly slide
+  // horizontally along the floor line" before it jumps.
+  it('ne glisse pas avant de décoller : pattes au sol, il reste sur place', () => {
+    const { frames } = need(atlas.actions['hop-intro'], 'hop-intro');
+    let liftOff = 0;
+    while (liftOff < frames && grounded('hop-intro', liftOff)) liftOff++;
+    let from = Number.NaN;
+    let planted = 0;
+    for (const t of watch(700, 240)) {
+      if (t.action !== 'hop-intro') from = t.x;
+      else if (t.frame < liftOff) {
+        planted += 1;
+        expect(Math.abs(t.x - from)).toBeLessThan(1);
+      }
+    }
+    expect(planted).toBeGreaterThan(0);
   });
 
   it('ne dessine la carotte qu’entre le moment où elle échappe au lapin et celui où il la reprend', () => {
