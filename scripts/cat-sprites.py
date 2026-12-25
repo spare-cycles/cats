@@ -21,6 +21,8 @@ Why this shape (sources in the git history of this file's PR):
   - A gait's intro, loop and outro are cut from ONE clip (stand -> walk -> stand):
     intro = frames before the loop, outro starts one whole number of periods after
     the loop starts, so leaving the loop at its boundary continues the same pose.
+    An intro of many strides (a clip that settles into its loop late) keeps its
+    first strides and its last, spliced where two frames match.
   - Returns (stand up, get up) are the time-reverse of the way down.
   - Sit and lie poses are the last frame of the clip that gets there, so identity
     and scale are the video's own, not a second image generation.
@@ -725,6 +727,35 @@ def find_gait(gr: list[np.ndarray]) -> dict:
     return dict(period=p, start=s, k=k, end=s + k * p, steady=[a, b], ratio=round(score, 3), seconds=round(p / VIDEO_FPS, 3))
 
 
+MAX_RUNUP = 3  # periods of run-up a gait keeps before its loop; a longer one is spliced
+
+
+def splice_runup(gr: list[np.ndarray], lp: dict) -> tuple[int, int] | None:
+    """Where to shorten the run-up of a clip that settles into its loop late.
+    The page plays a gait's whole run-up every time it sets off, so a run-up of
+    many strides makes every trip at least that long (the rabbit's hop: seven
+    hops before the loop, most of a strip to chase a carrot). Past MAX_RUNUP
+    periods, the first strides join the last at the two frames, a stride or
+    more apart, that match as well as the loop's own seam, as far apart as
+    possible. Returns (last frame before the cut, first frame after it), or
+    None when the run-up is short enough or no pair matches."""
+    s, p, a = lp["start"], lp["period"], lp["steady"][0]
+    if s - a <= MAX_RUNUP * p:
+        return None
+    base = float(np.mean([diff(gr[i], gr[i + 1]) for i in range(s, s + p)]))
+    limit = 1.25 * lp["ratio"]
+    pairs = []
+    for i in range(a, min(a + 2 * p, s)):
+        for j in range(i + p, s):
+            r = diff(gr[i], gr[j]) / base
+            if r <= limit:
+                pairs.append((j - i, -r, i, j))
+    if not pairs:
+        return None
+    _, _, i, j = max(pairs)
+    return i, j
+
+
 def stance_speed(masks: list[np.ndarray], lo: int, hi: int, max_lag: int = 8) -> float:
     """Floor speed under the cat over frames lo..hi, in video px per video frame.
 
@@ -811,10 +842,17 @@ def cut_gait(gr: list[np.ndarray], n: int, stand: np.ndarray, masks: list[np.nda
     s, p, e = lp["start"], lp["period"], lp["end"]
     tick = p / n
     loop_idx = [round(s + i * tick) for i in range(n)]
-    intro_idx, j = [], 1
-    while s - j * tick >= 0:
-        intro_idx.append(round(s - j * tick))
-        j += 1
+    # The run-up is sampled back from the loop's start, on a timeline where
+    # frame `after` follows frame `before` directly when the run-up is spliced.
+    cut = splice_runup(gr, lp)
+    if cut:
+        lp["runup_cut"] = list(cut)
+    before, after = cut or (0, 0)
+    real = lambda v: v if v >= after else v - (after - before)
+    intro_idx, v = [], s - tick
+    while real(v) >= 0:
+        intro_idx.append(round(real(v)))
+        v -= tick
     intro_idx.reverse()
     outro_idx, j = [], 0
     while e + j * tick < len(gr) - 1 - tick / 2:

@@ -231,20 +231,28 @@ export function createRabbitEngine(atlas: Atlas): RabbitEngine {
     };
   }
 
-  // Hop loops that end on the floor going `dir`, best first: away from the
-  // cats, so the rabbit does not end up sitting inside one.
+  // Hop loops that end on the floor going `dir`, best first: those whose
+  // carrot and hops pass no cat, then those that at least end away from the
+  // cats, so the rabbit neither hops through one nor sits inside one.
   function chases(r: Rabbit, world: World, dir: number): number[] {
     const fits = [];
     for (let n = 0; n <= MAX_LOOPS; n++) {
       const end = r.x + dir * reach(n);
       if (end >= 0 && end <= world.width - CELL) fits.push(n);
     }
-    const clear = fits.filter((n) =>
-      world.cats.every(
-        (c) => Math.abs(c.x - (r.x + dir * reach(n))) >= CELL * 0.6
-      )
+    const room = CELL * 0.6;
+    const end = (n: number) => r.x + dir * reach(n);
+    const passes = (n: number) => {
+      const lo = Math.min(r.x, end(n)) - room;
+      const hi = Math.max(r.x, end(n)) + room;
+      return world.cats.some((c) => c.x > lo && c.x < hi);
+    };
+    const clear = fits.filter((n) => !passes(n));
+    if (clear.length) return clear;
+    const apart = fits.filter((n) =>
+      world.cats.every((c) => Math.abs(c.x - end(n)) >= room)
     );
-    return clear.length ? clear : fits;
+    return apart.length ? apart : fits;
   }
 
   // The carrot's whole path from the release, planned at once: a fall that

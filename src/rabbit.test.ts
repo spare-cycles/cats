@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
+import catJson from '../assets/atlas.json';
 import rabbitJson from '../assets/rabbit.json';
 import { atlasSchema } from './atlas.js';
-import type { World } from './cat-brain.js';
+import { type Cat, createEngine, type World } from './cat-brain.js';
 import { createRabbitEngine, type Rabbit } from './rabbit.js';
+import { DEFAULT_CATS } from './roster.js';
 
 const atlas = atlasSchema.parse(rabbitJson);
 const CELL = atlas.cols;
@@ -18,6 +20,8 @@ function need<T>(v: T | undefined, what: string): T {
 const release = need(atlas.actions.drop?.release, 'drop release');
 const grab = need(atlas.actions['pick-up']?.grab, 'pick-up grab');
 const tumble = need(atlas.actions['carrot-tumble'], 'carrot-tumble');
+const travel = (n: string) =>
+  need(atlas.actions[n]?.steps, `${n} steps`).reduce((s, v) => s + v, 0);
 
 type Tick = {
   action: string;
@@ -27,13 +31,18 @@ type Tick = {
 };
 
 /**
- * `seconds` of a lone rabbit on a strip `width` sprite px wide, at 20 Hz like
- * a busy page; it starts in the middle unless `x` says where.
+ * `seconds` of a rabbit on a strip `width` sprite px wide, at 20 Hz like a
+ * busy page; it starts in the middle unless `x` says where, alone unless
+ * `cats` share the strip.
  */
 function watch(
   width: number,
   seconds: number,
-  { seed = 3, x = width / 2 - CELL / 2 } = {}
+  {
+    seed = 3,
+    x = width / 2 - CELL / 2,
+    cats = [],
+  }: { seed?: number; x?: number; cats?: Cat[] } = {}
 ): Tick[] {
   const engine = createRabbitEngine(atlas);
   const rabbit = engine.createRabbit({
@@ -42,7 +51,7 @@ function watch(
     x,
     seed,
   });
-  const world: World = { width, cursor: null, cats: [], events: [] };
+  const world: World = { width, cursor: null, cats, events: [] };
   const ticks: Tick[] = [];
   for (let t = 50; t <= seconds * 1000; t += 50) {
     engine.advance(rabbit, world, t);
@@ -119,12 +128,36 @@ describe('Le lapin à la carotte', () => {
     expect(tumbling).toBeGreaterThan(0);
   });
 
+  // The model review of the page: the rabbit "hops right over the middle cat
+  // to pick it up".
+  it('ne bondit pas par-dessus un chat quand une course plus courte s’arrête avant lui', () => {
+    const x = 100;
+    const room = CELL * 0.6;
+    // A cat just past where the shortest chase ends: only that chase stops
+    // before it, and the longest ends clear on its far side, where a rabbit
+    // that kept clear of cats only where it stops would hop.
+    const shortest = travel('hop-intro') + travel('hop-outro');
+    const catX = x + shortest + room + 1;
+    const butter = DEFAULT_CATS.find((c) => c.name === 'Butter');
+    if (!butter) throw new Error('no Butter in the default cats');
+    const cat = createEngine(atlasSchema.parse(catJson)).createCat({
+      ...butter,
+      x: catX,
+      brain: false,
+    });
+    for (let seed = 1; seed <= 12; seed++) {
+      const ticks = watch(700, 30, { seed, x, cats: [cat] });
+      const grab = ticks.find((t) => t.action === 'pick-up');
+      if (!grab) throw new Error(`seed ${seed}: no chase in 30 s`);
+      expect(grab.x).toBeLessThanOrEqual(catX - room);
+    }
+  });
+
   it('reste sur un bandeau étroit, carotte comprise, et y fait demi-tour', () => {
-    const travel = (n: string) =>
-      need(atlas.actions[n]?.steps, `${n} steps`).reduce((s, v) => s + v, 0);
-    // Room for the shortest chase and a little more, never for two in a row.
+    // Room for the shortest chase and a little more, never for two in a row;
+    // it starts with that little more split either side of its first chase.
     const width = CELL + travel('hop-intro') + travel('hop-outro') + 20;
-    const ticks = watch(width, 240, { x: 0 });
+    const ticks = watch(width, 240, { x: 10 });
     for (const t of ticks) {
       expect(t.x).toBeGreaterThanOrEqual(0);
       expect(t.x).toBeLessThanOrEqual(width - CELL);
